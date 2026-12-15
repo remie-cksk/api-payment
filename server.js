@@ -82,14 +82,92 @@ function makeKhqr(cents, bill) {
   if (!r || r.status?.code !== 0) throw new Error('KHQR generation failed');
   return { qrString: r.data.qr, md5: r.data.md5, expiresAt };
 }
-async function bakongPaid(md5) {
-  const r = await fetch('https://api-bakong.nbc.gov.kh/v1/check_transaction_by_md5', {
-    method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + E.BAKONG_TOKEN },
-    body: JSON.stringify({ md5 }), signal: AbortSignal.timeout(10000),
-  });
-  const j = await r.json().catch(() => ({}));
-  return j.responseCode === 0 && !!j.data;
+
+// Verify a dynamic KHQR payment with Bakong. Never log the access token or full QR/md5.
+const BAKONG_CHECK_URL = E.BAKONG_CHECK_URL || 'https://api-bakong.nbc.gov.kh/v1/check_transaction_by_md5';
+const bakongLogTimes = new Map();
+
+function shouldLogBakong(key, force = false) {
+  const now = Date.now();
+  const previous = bakongLogTimes.get(key) || 0;
+  if (!force && now - previous < 15000) return false;
+  bakongLogTimes.set(key, now);
+  // Keep this diagnostic map bounded on long-running instances.
+  if (bakongLogTimes.size > 500) {
+    for (const [k, at] of bakongLogTimes) if (now - at > 10 * 60 * 1000) bakongLogTimes.delete(k);
+  }
+  return true;
 }
+
+async function bakongPaid(md5, meta = {}) {
+  const kind = String(meta.kind || 'payment');
+  const id = String(meta.id || '').slice(0, 80);
+  const md5Prefix = typeof md5 === 'string' ? md5.slice(0, 8) : 'missing';
+  const logKey = `${kind}:${md5Prefix}`;
+  const configuredToken = String(E.BAKONG_TOKEN || '').trim();
+  // Accept either a raw token or a value pasted with the "Bearer " prefix.
+  const token = configuredToken.replace(/^Bearer\s+/i, '').trim();
+  if (!token) {
+    if (shouldLogBakong(logKey)) console.error('[bakong] missing BAKONG_TOKEN', { kind, id, md5Prefix });
+    return false;
+  }
+  if (!md5 || typeof md5 !== 'string') throw new Error('Missing KHQR MD5 for Bakong check');
+
+  let r;
+  try {
+    r = await fetch(BAKONG_CHECK_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ md5 }),
+      signal: AbortSignal.timeout(10000),
+    });
+  } catch (e) {
+    if (shouldLogBakong(logKey)) console.error('[bakong] request failed', { kind, id, md5Prefix, message: String(e?.message || e).slice(0, 180) });
+    throw e;
+  }
+
+  const raw = await r.text();
+  let j = null;
+  try { j = JSON.parse(raw); } catch {}
+  const data = j?.data && typeof j.data === 'object' ? j.data : null;
+  const amount = data?.amount == null ? null : Number(data.amount);
+  const amountCents = Number.isFinite(amount) ? Math.round(amount * 100) : null;
+  const amountMatches = meta.expectedCents == null || amountCents == null
+    ? null : amountCents === Number(meta.expectedCents);
+  const currency = data?.currency == null ? null : String(data.currency).toUpperCase();
+  const currencyMatches = currency == null ? null : currency === 'USD';
+  const responseCode = Number(j?.responseCode);
+  const errorCode = j?.errorCode == null ? null : Number(j.errorCode);
+  const notFoundYet = responseCode === 1 && errorCode === 1;
+  const paid = r.ok && responseCode === 0 && !!data && amountMatches !== false && currencyMatches !== false;
+
+  const details = {
+    kind, id, md5Prefix,
+    httpStatus: r.status,
+    responseCode: Number.isFinite(responseCode) ? responseCode : null,
+    errorCode,
+    responseMessage: String(j?.responseMessage || (j ? '' : raw.slice(0, 120))).slice(0, 160),
+    hasData: !!data,
+    amount: amountCents == null ? null : amountCents / 100,
+    expectedAmount: meta.expectedCents == null ? null : Number(meta.expectedCents) / 100,
+    amountMatches,
+    currency,
+    currencyMatches,
+    receiverMatches: data?.toAccountId && E.BAKONG_ACCOUNT_ID
+      ? String(data.toAccountId).trim().toLowerCase() === String(E.BAKONG_ACCOUNT_ID).trim().toLowerCase()
+      : null,
+  };
+
+  if (paid) {
+    console.log('[bakong] PAID', details);
+  } else if (!r.ok || !j || (!notFoundYet && responseCode !== 0) || (responseCode === 0 && (!data || amountMatches === false || currencyMatches === false))) {
+    if (shouldLogBakong(logKey)) console.warn('[bakong] API error/rejection', details);
+  } else if (shouldLogBakong(logKey)) {
+    console.log('[bakong] WAITING', details);
+  }
+  return paid;
+}
+
 // Reuse this user's still-valid unpaid doc (same request), expire the others.
 async function reuseOrExpire(col, uid, match) {
   const snap = await db.collection(col).where('uid', '==', uid).where('status', '==', 'awaiting_payment').get();
@@ -166,7 +244,7 @@ app.get('/api/pay/status/:id', auth, wrap(async (req, res) => {
   if (o.status === 'processing') return res.json({ state: 'processing' });
   if (o.status !== 'awaiting_payment' || !o.payment?.md5) return res.json({ state: 'expired' });
   let paid = false;
-  try { paid = await bakongPaid(o.payment.md5); } catch (e) { console.error('bakong', e.message); }
+  try { paid = await bakongPaid(o.payment.md5, { kind: 'robux_order', id: ref.id, expectedCents: o.cents }); } catch (e) { console.error('[payment] Bakong check failed', { id: ref.id, message: String(e?.message || e).slice(0, 180) }); }
   if (paid) {
     const claimed = await db.runTransaction(async (t) => {
       const x = await t.get(ref);
@@ -201,33 +279,95 @@ app.post('/api/topup/create', auth, wrap(async (req, res) => {
   const cents = Math.round(Number(req.body.usd) * 100);
   if (!Number.isFinite(cents) || cents < 100 || cents > 10000) throw bad('Top-up must be $1 to $100');
   const reuse = await reuseOrExpire('topups', req.user.uid, (x) => x.cents === cents);
-  if (reuse) return res.json({ id: reuse.id, qr: await qrImg(reuse.data().payment.qrString), expiresAt: reuse.data().payment.expiresAt });
+  if (reuse) {
+    console.log('[topup] reusing active QR', { id: reuse.id, cents, expiresAt: reuse.data().payment.expiresAt });
+    return res.json({ id: reuse.id, qr: await qrImg(reuse.data().payment.qrString), expiresAt: reuse.data().payment.expiresAt });
+  }
   blocked(req, 'topup');
   const ref = db.collection('topups').doc(), k = makeKhqr(cents, ref.id.slice(0, 20));
   await ref.set({ uid: req.user.uid, cents, status: 'awaiting_payment', date: new Date().toISOString(), payment: k });
+  console.log('[topup] QR created', {
+    id: ref.id, amount: cents / 100, currency: 'USD', expiresAt: k.expiresAt,
+    md5Prefix: String(k.md5 || '').slice(0, 8), bakongTokenConfigured: !!String(E.BAKONG_TOKEN || '').trim(),
+    receiverConfigured: !!String(E.BAKONG_ACCOUNT_ID || '').trim(),
+  });
   res.json({ id: ref.id, qr: await qrImg(k.qrString), expiresAt: k.expiresAt });
 }));
 
 app.get('/api/topup/status/:id', auth, wrap(async (req, res) => {
   pollLimit(req);
   const ref = db.collection('topups').doc(String(req.params.id)), s = await ref.get();
-  if (!s.exists || s.data().uid !== req.user.uid) throw bad('Not found', 404);
+  if (!s.exists || s.data().uid !== req.user.uid) {
+    console.warn('[topup] status request not found/unauthorized', { id: ref.id });
+    throw bad('Not found', 404);
+  }
   const o = s.data();
   if (o.status === 'paid') return res.json({ state: 'done', cents: o.cents });
-  if (o.status !== 'awaiting_payment') return res.json({ state: 'expired' });
-  let paid = false;
-  try { paid = await bakongPaid(o.payment.md5); } catch (e) { console.error('bakong', e.message); }
-  if (paid) {
-    await db.runTransaction(async (t) => {
-      const x = await t.get(ref); if (x.data().status !== 'awaiting_payment') return;
-      const bref = db.collection('balances').doc(o.uid), b = await t.get(bref);
-      t.set(bref, { cents: (b.exists ? b.data().cents || 0 : 0) + o.cents, updatedAt: new Date().toISOString() }, { merge: true });
-      t.set(db.collection('balanceTx').doc(), { uid: o.uid, cents: o.cents, kind: 'topup', topupId: ref.id, at: new Date().toISOString() });
-      t.update(ref, { status: 'paid', paidAt: new Date().toISOString() });
-    });
-    return res.json({ state: 'done', cents: o.cents });
+  if (o.status !== 'awaiting_payment') {
+    console.log('[topup] status is not awaiting_payment', { id: ref.id, status: o.status });
+    return res.json({ state: 'expired' });
   }
-  if (Date.now() > o.payment.expiresAt + 60000) { await ref.update({ status: 'expired' }); return res.json({ state: 'expired' }); }
+  if (!o.payment?.md5) {
+    console.error('[topup] missing payment.md5', { id: ref.id });
+    throw new Error('Top-up record is missing its KHQR MD5');
+  }
+
+  let paid = false;
+  try {
+    paid = await bakongPaid(o.payment.md5, { kind: 'topup', id: ref.id, expectedCents: o.cents });
+  } catch (e) {
+    console.error('[topup] Bakong check failed', { id: ref.id, message: String(e?.message || e).slice(0, 180) });
+  }
+
+  if (paid) {
+    const result = await db.runTransaction(async (t) => {
+      const x = await t.get(ref);
+      if (!x.exists) return { credited: false, status: 'missing' };
+      const current = x.data();
+      // A concurrent poll may already have credited this top-up. Never add it twice.
+      if (current.status === 'paid') return { credited: true, alreadyPaid: true };
+      if (current.status !== 'awaiting_payment') return { credited: false, status: current.status };
+      const bref = db.collection('balances').doc(current.uid);
+      const b = await t.get(bref);
+      const before = b.exists ? Number(b.data().cents || 0) : 0;
+      const after = before + Number(current.cents);
+      const now = new Date().toISOString();
+      t.set(bref, { cents: after, updatedAt: now }, { merge: true });
+      t.set(db.collection('balanceTx').doc(), {
+        uid: current.uid, cents: current.cents, kind: 'topup', topupId: ref.id, at: now,
+      });
+      t.update(ref, { status: 'paid', paidAt: now });
+      return { credited: true, before, after };
+    });
+
+    if (result.credited) {
+      console.log('[topup] balance credited', {
+        id: ref.id, amount: o.cents / 100,
+        alreadyPaid: !!result.alreadyPaid,
+        balanceBefore: result.before == null ? null : result.before / 100,
+        balanceAfter: result.after == null ? null : result.after / 100,
+      });
+      return res.json({ state: 'done', cents: o.cents });
+    }
+    console.error('[topup] paid at Bakong but Firestore record was not awaiting_payment', { id: ref.id, status: result.status });
+    return res.json({ state: result.status === 'paid' ? 'done' : 'expired', cents: o.cents });
+  }
+
+  if (Date.now() > o.payment.expiresAt + 60000) {
+    // Re-check status atomically so a concurrent paid poll cannot be overwritten as expired.
+    const finalStatus = await db.runTransaction(async (t) => {
+      const latest = await t.get(ref);
+      if (!latest.exists) return 'missing';
+      const status = latest.data().status;
+      if (status === 'paid') return 'paid';
+      if (status !== 'awaiting_payment') return status;
+      t.update(ref, { status: 'expired' });
+      return 'expired';
+    });
+    if (finalStatus === 'paid') return res.json({ state: 'done', cents: o.cents });
+    console.log('[topup] QR expired without a confirmed Bakong payment', { id: ref.id, cents: o.cents, status: finalStatus });
+    return res.json({ state: 'expired' });
+  }
   res.json({ state: 'waiting' });
 }));
 
@@ -250,4 +390,4 @@ app.get('/api/stock', wrap(async (req, res) => {
 }));
 
 app.get('/health', (_, res) => res.send('ok'));
-app.listen(E.PORT || 3000, () => console.log('Auto Robux server up'));
+app.listen(E.PORT || 3000, () => console.log('Auto Robux server up | Bakong token configured:', !!String(E.BAKONG_TOKEN || '').trim()));
