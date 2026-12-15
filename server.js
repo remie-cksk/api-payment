@@ -87,6 +87,21 @@ function makeKhqr(cents, bill) {
 const BAKONG_CHECK_URL = E.BAKONG_CHECK_URL || 'https://api-bakong.nbc.gov.kh/v1/check_transaction_by_md5';
 const bakongLogTimes = new Map();
 
+// ---- Protect Bakong's daily request limit (about 100 checks/day per token) ----
+const bakongCache = new Map(); // md5 -> { at, paid }: one real Bakong call is shared by every poll of the same QR
+const BAKONG_MIN_GAP = Number(E.BAKONG_MIN_GAP_MS || 12000); // min ms between real Bakong calls for the same QR
+const BAKONG_RETRY_MS = (Number(E.BAKONG_RETRY_MINUTES) || 15) * 60 * 1000; // after "limit exceeded", try again this often
+const LIMIT_HOLD_MS = 24 * 3600e3; // while Bakong is limited, keep a possibly-paid QR checkable for this long
+let bakongBlockedUntil = 0;
+const bakongLimited = () => Date.now() < bakongBlockedUntil;
+// Optional: set BLOCK_NEW_QR_WHEN_LIMITED=1 on Render to stop selling new QRs while Bakong cannot confirm payments.
+const blockIfLimited = () => {
+  if (E.BLOCK_NEW_QR_WHEN_LIMITED === '1' && bakongLimited()) {
+    throw bad("Payments are paused for now because Bakong's daily check limit was reached. Please try again later \uD83D\uDC96", 503);
+  }
+};
+setInterval(() => { const n = Date.now(); for (const [k, v] of bakongCache) if (n - v.at > 3600e3) bakongCache.delete(k); }, 600e3).unref();
+
 function shouldLogBakong(key, force = false) {
   const now = Date.now();
   const previous = bakongLogTimes.get(key) || 0;
@@ -112,6 +127,16 @@ async function bakongPaid(md5, meta = {}) {
     return false;
   }
   if (!md5 || typeof md5 !== 'string') throw new Error('Missing KHQR MD5 for Bakong check');
+
+  // Throttle: reuse a recent answer for this QR instead of calling Bakong again.
+  const cached = bakongCache.get(md5);
+  if (cached && (cached.paid || Date.now() - cached.at < BAKONG_MIN_GAP)) return cached.paid;
+  // Bakong said "daily limit exceeded": do not call it again until the retry time.
+  if (bakongLimited()) {
+    if (shouldLogBakong('limited')) console.warn('[bakong] daily limit reached - checks paused until', new Date(bakongBlockedUntil).toISOString());
+    return false;
+  }
+  bakongCache.set(md5, { at: Date.now(), paid: false });
 
   let r;
   try {
@@ -139,6 +164,7 @@ async function bakongPaid(md5, meta = {}) {
   const responseCode = Number(j?.responseCode);
   const errorCode = j?.errorCode == null ? null : Number(j.errorCode);
   const notFoundYet = responseCode === 1 && errorCode === 1;
+  if (errorCode === 17 || /request limit/i.test(String(j?.responseMessage || ''))) bakongBlockedUntil = Date.now() + BAKONG_RETRY_MS;
   const paid = r.ok && responseCode === 0 && !!data && amountMatches !== false && currencyMatches !== false;
 
   const details = {
@@ -165,6 +191,7 @@ async function bakongPaid(md5, meta = {}) {
   } else if (shouldLogBakong(logKey)) {
     console.log('[bakong] WAITING', details);
   }
+  bakongCache.set(md5, { at: Date.now(), paid });
   return paid;
 }
 
@@ -174,7 +201,8 @@ async function reuseOrExpire(col, uid, match) {
   let reuse = null;
   for (const d of snap.docs) {
     const x = d.data();
-    if (!reuse && match(x) && x.payment?.expiresAt > Date.now()) reuse = d; else await d.ref.update({ status: 'expired' });
+    if (!reuse && match(x) && x.payment?.expiresAt > Date.now()) reuse = d;
+    else if (!x.needsCheck || Date.now() > (x.payment?.expiresAt || 0) + LIMIT_HOLD_MS) await d.ref.update({ status: 'expired' });
   }
   return reuse;
 }
@@ -226,23 +254,20 @@ app.post('/api/pay/create', auth, wrap(async (req, res) => {
   const p = parseOrder(req.body), uid = req.user.uid;
   const sig = JSON.stringify([p.items.map((i) => [i.key, i.qty]), p.roblox, p.cents]);
   const reuse = await reuseOrExpire('orders', uid, (x) => x.sig === sig);
-  if (reuse) return res.json({ orderId: reuse.id, qr: await qrImg(reuse.data().payment.qrString), expiresAt: reuse.data().payment.expiresAt });
+  if (reuse) return res.json({ orderId: reuse.id, qr: await qrImg(reuse.data().payment.qrString), expiresAt: reuse.data().payment.expiresAt, limited: bakongLimited() });
+  blockIfLimited();
   blocked(req, 'create');
   const ref = db.collection('orders').doc(), k = makeKhqr(p.cents, ref.id.slice(0, 20));
   await ref.set(orderDoc(req.user, p, 'awaiting_payment', { sig, payment: { ref: '', bank: '', note: '', hasImage: false, ...k } }));
-  res.json({ orderId: ref.id, qr: await qrImg(k.qrString), expiresAt: k.expiresAt });
+  res.json({ orderId: ref.id, qr: await qrImg(k.qrString), expiresAt: k.expiresAt, limited: bakongLimited() });
 }));
 
-app.get('/api/pay/status/:id', auth, wrap(async (req, res) => {
-  pollLimit(req);
-  const ref = db.collection('orders').doc(String(req.params.id)), s = await ref.get();
-  if (!s.exists || s.data().uid !== req.user.uid || s.data().type !== 'robux') throw bad('Order not found', 404);
-  const o = s.data();
-  if (o.status === 'approved') return res.json({ state: 'done' });
-  if (o.credited) return res.json({ state: 'refunded' });
-  if (o.status === 'pending' && o.payment?.paid) return res.json({ state: 'review' });
-  if (o.status === 'processing') return res.json({ state: 'processing' });
-  if (o.status !== 'awaiting_payment' || !o.payment?.md5) return res.json({ state: 'expired' });
+async function checkOrder(ref, o) {
+  if (o.status === 'approved') return { state: 'done' };
+  if (o.credited) return { state: 'refunded' };
+  if (o.status === 'pending' && o.payment?.paid) return { state: 'review' };
+  if (o.status === 'processing') return { state: 'processing' };
+  if (o.status !== 'awaiting_payment' || !o.payment?.md5) return { state: 'expired' };
   let paid = false;
   try { paid = await bakongPaid(o.payment.md5, { kind: 'robux_order', id: ref.id, expectedCents: o.cents }); } catch (e) { console.error('[payment] Bakong check failed', { id: ref.id, message: String(e?.message || e).slice(0, 180) }); }
   if (paid) {
@@ -252,11 +277,23 @@ app.get('/api/pay/status/:id', auth, wrap(async (req, res) => {
       t.update(ref, { status: 'processing', 'payment.paid': true, 'payment.paidAt': new Date().toISOString() });
       return true;
     });
-    if (claimed) return res.json({ state: await deliver(ref, { ...o, status: 'processing' }) });
-    return res.json({ state: 'processing' });
+    if (claimed) return { state: await deliver(ref, { ...o, status: 'processing' }) };
+    return { state: 'processing' };
   }
-  if (Date.now() > o.payment.expiresAt + 60000) { await ref.update({ status: 'expired' }); return res.json({ state: 'expired' }); }
-  res.json({ state: 'waiting' });
+  // Bakong cannot be checked right now: keep the order open (it may already be paid) and re-check later.
+  if (bakongLimited() && Date.now() < o.payment.expiresAt + LIMIT_HOLD_MS) {
+    if (!o.needsCheck) await ref.update({ needsCheck: true, limitedAt: new Date().toISOString() });
+    return { state: 'limited', retryAt: bakongBlockedUntil };
+  }
+  if (Date.now() > o.payment.expiresAt + 60000) { await ref.update({ status: 'expired' }); return { state: 'expired' }; }
+  return { state: 'waiting' };
+}
+
+app.get('/api/pay/status/:id', auth, wrap(async (req, res) => {
+  pollLimit(req);
+  const ref = db.collection('orders').doc(String(req.params.id)), s = await ref.get();
+  if (!s.exists || s.data().uid !== req.user.uid || s.data().type !== 'robux') throw bad('Order not found', 404);
+  res.json(await checkOrder(ref, s.data()));
 }));
 
 // ---------- pay from balance ----------
@@ -281,8 +318,9 @@ app.post('/api/topup/create', auth, wrap(async (req, res) => {
   const reuse = await reuseOrExpire('topups', req.user.uid, (x) => x.cents === cents);
   if (reuse) {
     console.log('[topup] reusing active QR', { id: reuse.id, cents, expiresAt: reuse.data().payment.expiresAt });
-    return res.json({ id: reuse.id, qr: await qrImg(reuse.data().payment.qrString), expiresAt: reuse.data().payment.expiresAt });
+    return res.json({ id: reuse.id, qr: await qrImg(reuse.data().payment.qrString), expiresAt: reuse.data().payment.expiresAt, limited: bakongLimited() });
   }
+  blockIfLimited();
   blocked(req, 'topup');
   const ref = db.collection('topups').doc(), k = makeKhqr(cents, ref.id.slice(0, 20));
   await ref.set({ uid: req.user.uid, cents, status: 'awaiting_payment', date: new Date().toISOString(), payment: k });
@@ -291,21 +329,14 @@ app.post('/api/topup/create', auth, wrap(async (req, res) => {
     md5Prefix: String(k.md5 || '').slice(0, 8), bakongTokenConfigured: !!String(E.BAKONG_TOKEN || '').trim(),
     receiverConfigured: !!String(E.BAKONG_ACCOUNT_ID || '').trim(),
   });
-  res.json({ id: ref.id, qr: await qrImg(k.qrString), expiresAt: k.expiresAt });
+  res.json({ id: ref.id, qr: await qrImg(k.qrString), expiresAt: k.expiresAt, limited: bakongLimited() });
 }));
 
-app.get('/api/topup/status/:id', auth, wrap(async (req, res) => {
-  pollLimit(req);
-  const ref = db.collection('topups').doc(String(req.params.id)), s = await ref.get();
-  if (!s.exists || s.data().uid !== req.user.uid) {
-    console.warn('[topup] status request not found/unauthorized', { id: ref.id });
-    throw bad('Not found', 404);
-  }
-  const o = s.data();
-  if (o.status === 'paid') return res.json({ state: 'done', cents: o.cents });
+async function checkTopup(ref, o) {
+  if (o.status === 'paid') return { state: 'done', cents: o.cents };
   if (o.status !== 'awaiting_payment') {
     console.log('[topup] status is not awaiting_payment', { id: ref.id, status: o.status });
-    return res.json({ state: 'expired' });
+    return { state: 'expired' };
   }
   if (!o.payment?.md5) {
     console.error('[topup] missing payment.md5', { id: ref.id });
@@ -347,10 +378,16 @@ app.get('/api/topup/status/:id', auth, wrap(async (req, res) => {
         balanceBefore: result.before == null ? null : result.before / 100,
         balanceAfter: result.after == null ? null : result.after / 100,
       });
-      return res.json({ state: 'done', cents: o.cents });
+      return { state: 'done', cents: o.cents };
     }
     console.error('[topup] paid at Bakong but Firestore record was not awaiting_payment', { id: ref.id, status: result.status });
-    return res.json({ state: result.status === 'paid' ? 'done' : 'expired', cents: o.cents });
+    return { state: result.status === 'paid' ? 'done' : 'expired', cents: o.cents };
+  }
+
+  // Bakong cannot be checked right now: keep the top-up open (it may already be paid) and re-check later.
+  if (bakongLimited() && Date.now() < o.payment.expiresAt + LIMIT_HOLD_MS) {
+    if (!o.needsCheck) await ref.update({ needsCheck: true, limitedAt: new Date().toISOString() });
+    return { state: 'limited', retryAt: bakongBlockedUntil };
   }
 
   if (Date.now() > o.payment.expiresAt + 60000) {
@@ -364,12 +401,37 @@ app.get('/api/topup/status/:id', auth, wrap(async (req, res) => {
       t.update(ref, { status: 'expired' });
       return 'expired';
     });
-    if (finalStatus === 'paid') return res.json({ state: 'done', cents: o.cents });
+    if (finalStatus === 'paid') return { state: 'done', cents: o.cents };
     console.log('[topup] QR expired without a confirmed Bakong payment', { id: ref.id, cents: o.cents, status: finalStatus });
-    return res.json({ state: 'expired' });
+    return { state: 'expired' };
   }
-  res.json({ state: 'waiting' });
+  return { state: 'waiting' };
+}
+
+app.get('/api/topup/status/:id', auth, wrap(async (req, res) => {
+  pollLimit(req);
+  const ref = db.collection('topups').doc(String(req.params.id)), s = await ref.get();
+  if (!s.exists || s.data().uid !== req.user.uid) {
+    console.warn('[topup] status request not found/unauthorized', { id: ref.id });
+    throw bad('Not found', 404);
+  }
+  res.json(await checkTopup(ref, s.data()));
 }));
+
+// Background re-check: payments that were waiting while Bakong's daily limit was reached get confirmed
+// automatically once Bakong accepts requests again (nobody has to keep the page open).
+async function sweepLimited() {
+  if (bakongLimited()) return;
+  for (const col of ['topups', 'orders']) {
+    const snap = await db.collection(col).where('needsCheck', '==', true).where('status', '==', 'awaiting_payment').limit(10).get();
+    for (const d of snap.docs) {
+      if (bakongLimited()) return;
+      try { await (col === 'topups' ? checkTopup(d.ref, d.data()) : checkOrder(d.ref, d.data())); }
+      catch (e) { console.error('[sweep] check failed', { col, id: d.id, message: String(e?.message || e).slice(0, 180) }); }
+    }
+  }
+}
+setInterval(() => sweepLimited().catch((e) => console.error('[sweep]', String(e?.message || e).slice(0, 180))), 5 * 60 * 1000).unref();
 
 // ---------- real supplier stock (needs SUPPLIER_STOCK_URL from the supplier's API page) ----------
 let stockCache = { at: 0, robux: null };
