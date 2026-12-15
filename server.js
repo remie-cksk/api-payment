@@ -1,5 +1,6 @@
 // Tinhmk auto Robux: Bakong KHQR -> buysellrobux delivery, with balance, anti-spam and live stock.
 require('dotenv').config();
+const crypto = require('crypto');
 const express = require('express');
 const cors = require('cors');
 const admin = require('firebase-admin');
@@ -16,8 +17,10 @@ app.use(express.json({ limit: '20kb' }));
 app.use(cors({ origin: (E.ALLOWED_ORIGIN || '').split(',').map((s) => s.trim().replace(/\/$/, '')).filter(Boolean) }));
 
 const WINDOW_MS = (Number(E.PAY_WINDOW_MINUTES) || 10) * 60 * 1000;
-const MIN_RATE = Number(E.MIN_USD_PER_ROBUX || 0.0085);
+const MIN_RATE = Number(E.MIN_USD_PER_ROBUX || 0.0085); // fallback only when config/prices is missing
 const SUPPLIER_URL = 'https://buysellrobux.com/api/v1/robux/orders';
+const REF_PTS = 25, REF_MAX = 5, DAILY_PTS = 10;
+const DEFAULT_TIERS = [[50, .55], [100, .95], [200, 1.89], [300, 2.69], [400, 3.59], [500, 4.49], [600, 5.39], [700, 6.29], [800, 7.19], [1000, 8.99]];
 const bad = (m, status = 400) => Object.assign(new Error(m), { status });
 const wrap = (fn) => (req, res) => fn(req, res).catch((e) => {
   if (e.status) return res.status(e.status).json({ error: e.message });
@@ -25,6 +28,7 @@ const wrap = (fn) => (req, res) => fn(req, res).catch((e) => {
 });
 const qrImg = (s) => QRCode.toDataURL(s, { width: 520, margin: 1 });
 const robuxOf = (o) => (o.items || []).reduce((s, i) => s + Number(i.key) * Number(i.qty), 0);
+const todayKey = () => new Date(Date.now() + 7 * 3600e3).toISOString().slice(0, 10); // Cambodia day
 
 // ---------- anti-spam ----------
 const hits = new Map();
@@ -34,12 +38,18 @@ function limited(key, max, ms) {
   a.push(now); hits.set(key, a); return false;
 }
 setInterval(() => { const n = Date.now(); for (const [k, a] of hits) if (!a.some((t) => n - t < 3600e3)) hits.delete(k); }, 600e3).unref();
-// Called only when a NEW QR / payment would be made (re-showing an active QR is free).
-function blocked(req, scope) {
+
+// QR generation is UNLIMITED: making, re-making or abandoning QRs never counts toward any limit.
+// Only a short flood-guard gap (not a limit) protects the server.
+// The real limit counts ONLY successfully PAID orders / top-ups.
+const paidHits = new Map();
+const PAID_PER_HOUR = Number(E.LIMIT_PAID_PER_HOUR || 6);
+const paidRecent = (k) => { const a = (paidHits.get(k) || []).filter((t) => Date.now() - t < 3600e3); paidHits.set(k, a); return a; };
+function markPaid(uid, scope) { const k = `${scope}:${uid}`; const a = paidRecent(k); a.push(Date.now()); paidHits.set(k, a); }
+function guardNew(req, scope) {
   const uid = req.user.uid;
-  if (limited(`gap:${scope}:${uid}`, 1, 8000)) throw bad('Please wait a few seconds before trying again.', 429);
-  if (limited(`ip:${scope}:${req.ip}`, Number(E.LIMIT_IP_PER_HOUR || 15), 3600e3)
-    || limited(`uid:${scope}:${uid}`, Number(E.LIMIT_USER_PER_HOUR || 6), 3600e3)) throw bad('Too many attempts. Please try again later.', 429);
+  if (limited(`gap:${scope}:${uid}`, 1, 3000)) throw bad('Please wait a moment before trying again.', 429);
+  if (paidRecent(`${scope}:${uid}`).length >= PAID_PER_HOUR) throw bad('You reached the hourly limit of completed payments. Please try again later.', 429);
 }
 const pollLimit = (req) => { if (limited(`poll:${req.ip}`, 150, 60000)) throw bad('Too many requests', 429); };
 
@@ -48,12 +58,41 @@ async function auth(req, res, next) {
     const t = (req.headers.authorization || '').replace(/^Bearer /, '');
     req.user = await admin.auth().verifyIdToken(t);
     if (!req.user.email) throw new Error('no email');
-    next();
-  } catch { res.status(401).json({ error: 'Please sign in again' }); }
+  } catch { return res.status(401).json({ error: 'Please sign in again' }); }
+  // Firebase App Check: set ENFORCE_APP_CHECK=1 on Render once the site key is live in index.html.
+  if (E.ENFORCE_APP_CHECK === '1') {
+    try { await admin.appCheck().verifyToken(String(req.headers['x-firebase-appcheck'] || '')); }
+    catch { return res.status(401).json({ error: 'App check failed. Please refresh the page.' }); }
+  }
+  next();
 }
 
-// ---------- helpers ----------
-function parseOrder(b) {
+// ---------- server-side price verification ----------
+let cfgCache = { at: 0, prices: {} };
+async function pricesCfg() {
+  if (Date.now() - cfgCache.at > 60000) {
+    const s = await db.collection('config').doc('prices').get();
+    cfgCache = { at: Date.now(), prices: s.exists ? s.data() : {} };
+  }
+  return cfgCache.prices;
+}
+// Lowest price a customer can legitimately pay (best tier rate - active sale - promo OR max points discount).
+async function minCents(robux, promo) {
+  const c = await pricesCfg();
+  const tiers = (Array.isArray(c.tiers) && c.tiers.length ? c.tiers : DEFAULT_TIERS).map(([a, p]) => [Number(a), Number(p)]);
+  const sale = c.sale && c.sale.pct > 0 && new Date(c.sale.until) > new Date() ? Number(c.sale.pct) : 0;
+  let rate = Math.min(...tiers.map(([a, p]) => p / a)) * (1 - sale / 100);
+  if (!Number.isFinite(rate) || rate <= 0) rate = MIN_RATE;
+  let disc = Number(E.PTS_MAX_DISCOUNT || 0.3); // points discount cap (match your site's points cap)
+  if (promo) {
+    const s = await db.collection('promos').doc(promo).get(), x = s.exists && s.data();
+    if (!x || Date.now() > Date.parse(x.end + 'T23:59:59+07:00') || x.used >= x.limit) throw bad('Promo code is invalid or used up');
+    disc = Number(x.pct) / 100;
+  }
+  return Math.floor(robux * rate * (1 - disc) * 100) - 1;
+}
+
+async function parseOrder(b) {
   const roblox = String(b.roblox || '').trim().replace(/^@/, '');
   if (!/^[A-Za-z0-9_]{3,20}$/.test(roblox)) throw bad('Invalid Roblox username');
   if (!Array.isArray(b.items) || !b.items.length || b.items.length > 20) throw bad('Bad items');
@@ -65,8 +104,9 @@ function parseOrder(b) {
   const robux = items.reduce((s, i) => s + Number(i.key) * i.qty, 0);
   const cents = Math.round(Number(b.total) * 100);
   if (robux < 50 || robux > 10000) throw bad('Amount must be 50 to 10,000 Robux');
-  if (!Number.isFinite(cents) || cents <= 0 || cents < Math.floor(robux * MIN_RATE * 100)) throw bad('Price mismatch');
-  return { roblox, items, robux, cents, title: String(b.title || 'Robux ' + robux).slice(0, 80), promo: String(b.promo || '').slice(0, 30) };
+  const promo = String(b.promo || '').slice(0, 30);
+  if (!Number.isFinite(cents) || cents <= 0 || cents < await minCents(robux, promo)) throw bad('Price mismatch');
+  return { roblox, items, robux, cents, title: String(b.title || 'Robux ' + robux).slice(0, 80), promo };
 }
 const orderDoc = (u, p, status, extra) => ({
   uid: u.uid, userEmail: u.email, userName: u.name || u.email.split('@')[0], type: 'robux', title: p.title, items: p.items,
@@ -89,12 +129,11 @@ const bakongLogTimes = new Map();
 
 // ---- Protect Bakong's daily request limit (about 100 checks/day per token) ----
 const bakongCache = new Map(); // md5 -> { at, paid }: one real Bakong call is shared by every poll of the same QR
-const BAKONG_MIN_GAP = Number(E.BAKONG_MIN_GAP_MS || 12000); // min ms between real Bakong calls for the same QR
-const BAKONG_RETRY_MS = (Number(E.BAKONG_RETRY_MINUTES) || 15) * 60 * 1000; // after "limit exceeded", try again this often
+const BAKONG_MIN_GAP = Number(E.BAKONG_MIN_GAP_MS || 12000);
+const BAKONG_RETRY_MS = (Number(E.BAKONG_RETRY_MINUTES) || 15) * 60 * 1000;
 const LIMIT_HOLD_MS = 24 * 3600e3; // while Bakong is limited, keep a possibly-paid QR checkable for this long
 let bakongBlockedUntil = 0;
 const bakongLimited = () => Date.now() < bakongBlockedUntil;
-// Optional: set BLOCK_NEW_QR_WHEN_LIMITED=1 on Render to stop selling new QRs while Bakong cannot confirm payments.
 const blockIfLimited = () => {
   if (E.BLOCK_NEW_QR_WHEN_LIMITED === '1' && bakongLimited()) {
     throw bad("Payments are paused for now because Bakong's daily check limit was reached. Please try again later \uD83D\uDC96", 503);
@@ -107,7 +146,6 @@ function shouldLogBakong(key, force = false) {
   const previous = bakongLogTimes.get(key) || 0;
   if (!force && now - previous < 15000) return false;
   bakongLogTimes.set(key, now);
-  // Keep this diagnostic map bounded on long-running instances.
   if (bakongLogTimes.size > 500) {
     for (const [k, at] of bakongLogTimes) if (now - at > 10 * 60 * 1000) bakongLogTimes.delete(k);
   }
@@ -119,19 +157,15 @@ async function bakongPaid(md5, meta = {}) {
   const id = String(meta.id || '').slice(0, 80);
   const md5Prefix = typeof md5 === 'string' ? md5.slice(0, 8) : 'missing';
   const logKey = `${kind}:${md5Prefix}`;
-  const configuredToken = String(E.BAKONG_TOKEN || '').trim();
-  // Accept either a raw token or a value pasted with the "Bearer " prefix.
-  const token = configuredToken.replace(/^Bearer\s+/i, '').trim();
+  const token = String(E.BAKONG_TOKEN || '').trim().replace(/^Bearer\s+/i, '').trim();
   if (!token) {
     if (shouldLogBakong(logKey)) console.error('[bakong] missing BAKONG_TOKEN', { kind, id, md5Prefix });
     return false;
   }
   if (!md5 || typeof md5 !== 'string') throw new Error('Missing KHQR MD5 for Bakong check');
 
-  // Throttle: reuse a recent answer for this QR instead of calling Bakong again.
   const cached = bakongCache.get(md5);
   if (cached && (cached.paid || Date.now() - cached.at < BAKONG_MIN_GAP)) return cached.paid;
-  // Bakong said "daily limit exceeded": do not call it again until the retry time.
   if (bakongLimited()) {
     if (shouldLogBakong('limited')) console.warn('[bakong] daily limit reached - checks paused until', new Date(bakongBlockedUntil).toISOString());
     return false;
@@ -157,8 +191,7 @@ async function bakongPaid(md5, meta = {}) {
   const data = j?.data && typeof j.data === 'object' ? j.data : null;
   const amount = data?.amount == null ? null : Number(data.amount);
   const amountCents = Number.isFinite(amount) ? Math.round(amount * 100) : null;
-  const amountMatches = meta.expectedCents == null || amountCents == null
-    ? null : amountCents === Number(meta.expectedCents);
+  const amountMatches = meta.expectedCents == null || amountCents == null ? null : amountCents === Number(meta.expectedCents);
   const currency = data?.currency == null ? null : String(data.currency).toUpperCase();
   const currencyMatches = currency == null ? null : currency === 'USD';
   const responseCode = Number(j?.responseCode);
@@ -168,41 +201,34 @@ async function bakongPaid(md5, meta = {}) {
   const paid = r.ok && responseCode === 0 && !!data && amountMatches !== false && currencyMatches !== false;
 
   const details = {
-    kind, id, md5Prefix,
-    httpStatus: r.status,
-    responseCode: Number.isFinite(responseCode) ? responseCode : null,
-    errorCode,
+    kind, id, md5Prefix, httpStatus: r.status,
+    responseCode: Number.isFinite(responseCode) ? responseCode : null, errorCode,
     responseMessage: String(j?.responseMessage || (j ? '' : raw.slice(0, 120))).slice(0, 160),
-    hasData: !!data,
-    amount: amountCents == null ? null : amountCents / 100,
+    hasData: !!data, amount: amountCents == null ? null : amountCents / 100,
     expectedAmount: meta.expectedCents == null ? null : Number(meta.expectedCents) / 100,
-    amountMatches,
-    currency,
-    currencyMatches,
+    amountMatches, currency, currencyMatches,
     receiverMatches: data?.toAccountId && E.BAKONG_ACCOUNT_ID
-      ? String(data.toAccountId).trim().toLowerCase() === String(E.BAKONG_ACCOUNT_ID).trim().toLowerCase()
-      : null,
+      ? String(data.toAccountId).trim().toLowerCase() === String(E.BAKONG_ACCOUNT_ID).trim().toLowerCase() : null,
   };
-
-  if (paid) {
-    console.log('[bakong] PAID', details);
-  } else if (!r.ok || !j || (!notFoundYet && responseCode !== 0) || (responseCode === 0 && (!data || amountMatches === false || currencyMatches === false))) {
+  if (paid) console.log('[bakong] PAID', details);
+  else if (!r.ok || !j || (!notFoundYet && responseCode !== 0) || (responseCode === 0 && (!data || amountMatches === false || currencyMatches === false))) {
     if (shouldLogBakong(logKey)) console.warn('[bakong] API error/rejection', details);
-  } else if (shouldLogBakong(logKey)) {
-    console.log('[bakong] WAITING', details);
-  }
+  } else if (shouldLogBakong(logKey)) console.log('[bakong] WAITING', details);
   bakongCache.set(md5, { at: Date.now(), paid });
   return paid;
 }
 
-// Reuse this user's still-valid unpaid doc (same request), expire the others.
+// Reuse this user's still-valid unpaid doc (same request). Other unpaid QRs are replaced ('cancelled'),
+// so changing the cart simply gives a fresh QR.
 async function reuseOrExpire(col, uid, match) {
   const snap = await db.collection(col).where('uid', '==', uid).where('status', '==', 'awaiting_payment').get();
   let reuse = null;
   for (const d of snap.docs) {
     const x = d.data();
     if (!reuse && match(x) && x.payment?.expiresAt > Date.now()) reuse = d;
-    else if (!x.needsCheck || Date.now() > (x.payment?.expiresAt || 0) + LIMIT_HOLD_MS) await d.ref.update({ status: 'expired' });
+    else if (!x.needsCheck || Date.now() > (x.payment?.expiresAt || 0) + LIMIT_HOLD_MS) {
+      await d.ref.update({ status: x.payment?.expiresAt > Date.now() ? 'cancelled' : 'expired', cancelReason: 'replaced', endedAt: new Date().toISOString() });
+    }
   }
   return reuse;
 }
@@ -242,7 +268,6 @@ async function deliver(ref, o) {
     });
     return 'done';
   }
-  // Clear rejection by the supplier (not a timeout/server fault): money goes to the customer's balance.
   if (r.status >= 400 && r.status < 500 && ![408, 409, 429].includes(r.status)) {
     await creditBack(ref, o, `supplier ${r.status} ${JSON.stringify(body)}`); return 'refunded';
   }
@@ -251,15 +276,40 @@ async function deliver(ref, o) {
 
 // ---------- pay with Bakong QR ----------
 app.post('/api/pay/create', auth, wrap(async (req, res) => {
-  const p = parseOrder(req.body), uid = req.user.uid;
+  const p = await parseOrder(req.body), uid = req.user.uid;
   const sig = JSON.stringify([p.items.map((i) => [i.key, i.qty]), p.roblox, p.cents]);
   const reuse = await reuseOrExpire('orders', uid, (x) => x.sig === sig);
   if (reuse) return res.json({ orderId: reuse.id, qr: await qrImg(reuse.data().payment.qrString), expiresAt: reuse.data().payment.expiresAt, limited: bakongLimited() });
   blockIfLimited();
-  blocked(req, 'create');
+  guardNew(req, 'order');
   const ref = db.collection('orders').doc(), k = makeKhqr(p.cents, ref.id.slice(0, 20));
   await ref.set(orderDoc(req.user, p, 'awaiting_payment', { sig, payment: { ref: '', bank: '', note: '', hasImage: false, ...k } }));
   res.json({ orderId: ref.id, qr: await qrImg(k.qrString), expiresAt: k.expiresAt, limited: bakongLimited() });
+}));
+
+// Customer opened an unpaid order (<10 min) from their profile: show the SAME QR again (free, no new QR).
+app.post('/api/pay/resume/:id', auth, wrap(async (req, res) => {
+  pollLimit(req);
+  const s = await db.collection('orders').doc(String(req.params.id)).get(), o = s.data();
+  if (!s.exists || o.uid !== req.user.uid || o.type !== 'robux') throw bad('Order not found', 404);
+  if (o.status !== 'awaiting_payment' || !(o.payment?.expiresAt > Date.now())) throw bad('This QR has expired', 410);
+  res.json({ orderId: s.id, qr: await qrImg(o.payment.qrString), expiresAt: o.payment.expiresAt, limited: bakongLimited() });
+}));
+
+// Customer cancels an unpaid order to change the cart. Checks Bakong first so a just-paid order is never cancelled.
+app.post('/api/pay/cancel/:id', auth, wrap(async (req, res) => {
+  pollLimit(req);
+  const ref = db.collection('orders').doc(String(req.params.id)), s = await ref.get(), o = s.data();
+  if (!s.exists || o.uid !== req.user.uid || o.type !== 'robux') throw bad('Order not found', 404);
+  if (o.status !== 'awaiting_payment') return res.json({ ok: false, state: (await checkOrder(ref, o)).state });
+  const r = await checkOrder(ref, o);
+  if (r.state === 'limited') throw bad('We are still confirming payments right now. Please wait a few minutes before cancelling.', 409);
+  if (r.state !== 'waiting' && r.state !== 'expired') return res.json({ ok: false, state: r.state }); // it was paid
+  await db.runTransaction(async (t) => {
+    const x = await t.get(ref);
+    if (x.data().status === 'awaiting_payment') t.update(ref, { status: 'cancelled', cancelReason: 'customer', endedAt: new Date().toISOString() });
+  });
+  res.json({ ok: true });
 }));
 
 async function checkOrder(ref, o) {
@@ -277,15 +327,14 @@ async function checkOrder(ref, o) {
       t.update(ref, { status: 'processing', 'payment.paid': true, 'payment.paidAt': new Date().toISOString() });
       return true;
     });
-    if (claimed) return { state: await deliver(ref, { ...o, status: 'processing' }) };
+    if (claimed) { markPaid(o.uid, 'order'); return { state: await deliver(ref, { ...o, status: 'processing' }) }; }
     return { state: 'processing' };
   }
-  // Bakong cannot be checked right now: keep the order open (it may already be paid) and re-check later.
   if (bakongLimited() && Date.now() < o.payment.expiresAt + LIMIT_HOLD_MS) {
     if (!o.needsCheck) await ref.update({ needsCheck: true, limitedAt: new Date().toISOString() });
     return { state: 'limited', retryAt: bakongBlockedUntil };
   }
-  if (Date.now() > o.payment.expiresAt + 60000) { await ref.update({ status: 'expired' }); return { state: 'expired' }; }
+  if (Date.now() > o.payment.expiresAt + 60000) { await ref.update({ status: 'expired', endedAt: new Date().toISOString() }); return { state: 'expired' }; }
   return { state: 'waiting' };
 }
 
@@ -298,8 +347,8 @@ app.get('/api/pay/status/:id', auth, wrap(async (req, res) => {
 
 // ---------- pay from balance ----------
 app.post('/api/pay/balance', auth, wrap(async (req, res) => {
-  const p = parseOrder(req.body);
-  blocked(req, 'bal');
+  const p = await parseOrder(req.body);
+  guardNew(req, 'order');
   const bref = db.collection('balances').doc(req.user.uid), ref = db.collection('orders').doc();
   await db.runTransaction(async (t) => {
     const b = await t.get(bref), have = b.exists ? b.data().cents || 0 : 0;
@@ -308,6 +357,7 @@ app.post('/api/pay/balance', auth, wrap(async (req, res) => {
     t.set(db.collection('balanceTx').doc(), { uid: req.user.uid, cents: -p.cents, kind: 'spend', orderId: ref.id, at: new Date().toISOString() });
     t.set(ref, orderDoc(req.user, p, 'processing', { paidWith: 'balance' }));
   });
+  markPaid(req.user.uid, 'order');
   res.json({ orderId: ref.id, state: await deliver(ref, (await ref.get()).data()) });
 }));
 
@@ -317,92 +367,64 @@ app.post('/api/topup/create', auth, wrap(async (req, res) => {
   if (!Number.isFinite(cents) || cents < 100 || cents > 10000) throw bad('Top-up must be $1 to $100');
   const reuse = await reuseOrExpire('topups', req.user.uid, (x) => x.cents === cents);
   if (reuse) {
-    console.log('[topup] reusing active QR', { id: reuse.id, cents, expiresAt: reuse.data().payment.expiresAt });
     return res.json({ id: reuse.id, qr: await qrImg(reuse.data().payment.qrString), expiresAt: reuse.data().payment.expiresAt, limited: bakongLimited() });
   }
   blockIfLimited();
-  blocked(req, 'topup');
+  guardNew(req, 'topup');
   const ref = db.collection('topups').doc(), k = makeKhqr(cents, ref.id.slice(0, 20));
   await ref.set({ uid: req.user.uid, cents, status: 'awaiting_payment', date: new Date().toISOString(), payment: k });
-  console.log('[topup] QR created', {
-    id: ref.id, amount: cents / 100, currency: 'USD', expiresAt: k.expiresAt,
-    md5Prefix: String(k.md5 || '').slice(0, 8), bakongTokenConfigured: !!String(E.BAKONG_TOKEN || '').trim(),
-    receiverConfigured: !!String(E.BAKONG_ACCOUNT_ID || '').trim(),
-  });
+  console.log('[topup] QR created', { id: ref.id, amount: cents / 100, expiresAt: k.expiresAt, md5Prefix: String(k.md5 || '').slice(0, 8) });
   res.json({ id: ref.id, qr: await qrImg(k.qrString), expiresAt: k.expiresAt, limited: bakongLimited() });
 }));
 
 async function checkTopup(ref, o) {
   if (o.status === 'paid') return { state: 'done', cents: o.cents };
-  if (o.status !== 'awaiting_payment') {
-    console.log('[topup] status is not awaiting_payment', { id: ref.id, status: o.status });
-    return { state: 'expired' };
-  }
-  if (!o.payment?.md5) {
-    console.error('[topup] missing payment.md5', { id: ref.id });
-    throw new Error('Top-up record is missing its KHQR MD5');
-  }
+  if (o.status !== 'awaiting_payment') return { state: 'expired' };
+  if (!o.payment?.md5) throw new Error('Top-up record is missing its KHQR MD5');
 
   let paid = false;
-  try {
-    paid = await bakongPaid(o.payment.md5, { kind: 'topup', id: ref.id, expectedCents: o.cents });
-  } catch (e) {
-    console.error('[topup] Bakong check failed', { id: ref.id, message: String(e?.message || e).slice(0, 180) });
-  }
+  try { paid = await bakongPaid(o.payment.md5, { kind: 'topup', id: ref.id, expectedCents: o.cents }); }
+  catch (e) { console.error('[topup] Bakong check failed', { id: ref.id, message: String(e?.message || e).slice(0, 180) }); }
 
   if (paid) {
     const result = await db.runTransaction(async (t) => {
       const x = await t.get(ref);
       if (!x.exists) return { credited: false, status: 'missing' };
       const current = x.data();
-      // A concurrent poll may already have credited this top-up. Never add it twice.
       if (current.status === 'paid') return { credited: true, alreadyPaid: true };
       if (current.status !== 'awaiting_payment') return { credited: false, status: current.status };
       const bref = db.collection('balances').doc(current.uid);
       const b = await t.get(bref);
       const before = b.exists ? Number(b.data().cents || 0) : 0;
-      const after = before + Number(current.cents);
       const now = new Date().toISOString();
-      t.set(bref, { cents: after, updatedAt: now }, { merge: true });
-      t.set(db.collection('balanceTx').doc(), {
-        uid: current.uid, cents: current.cents, kind: 'topup', topupId: ref.id, at: now,
-      });
+      t.set(bref, { cents: before + Number(current.cents), updatedAt: now }, { merge: true });
+      t.set(db.collection('balanceTx').doc(), { uid: current.uid, cents: current.cents, kind: 'topup', topupId: ref.id, at: now });
       t.update(ref, { status: 'paid', paidAt: now });
-      return { credited: true, before, after };
+      return { credited: true, before, after: before + Number(current.cents) };
     });
-
     if (result.credited) {
-      console.log('[topup] balance credited', {
-        id: ref.id, amount: o.cents / 100,
-        alreadyPaid: !!result.alreadyPaid,
-        balanceBefore: result.before == null ? null : result.before / 100,
-        balanceAfter: result.after == null ? null : result.after / 100,
-      });
+      if (!result.alreadyPaid) markPaid(o.uid, 'topup');
+      console.log('[topup] balance credited', { id: ref.id, amount: o.cents / 100, alreadyPaid: !!result.alreadyPaid });
       return { state: 'done', cents: o.cents };
     }
-    console.error('[topup] paid at Bakong but Firestore record was not awaiting_payment', { id: ref.id, status: result.status });
+    console.error('[topup] paid at Bakong but record was not awaiting_payment', { id: ref.id, status: result.status });
     return { state: result.status === 'paid' ? 'done' : 'expired', cents: o.cents };
   }
 
-  // Bakong cannot be checked right now: keep the top-up open (it may already be paid) and re-check later.
   if (bakongLimited() && Date.now() < o.payment.expiresAt + LIMIT_HOLD_MS) {
     if (!o.needsCheck) await ref.update({ needsCheck: true, limitedAt: new Date().toISOString() });
     return { state: 'limited', retryAt: bakongBlockedUntil };
   }
-
   if (Date.now() > o.payment.expiresAt + 60000) {
-    // Re-check status atomically so a concurrent paid poll cannot be overwritten as expired.
     const finalStatus = await db.runTransaction(async (t) => {
       const latest = await t.get(ref);
       if (!latest.exists) return 'missing';
       const status = latest.data().status;
-      if (status === 'paid') return 'paid';
       if (status !== 'awaiting_payment') return status;
-      t.update(ref, { status: 'expired' });
+      t.update(ref, { status: 'expired', endedAt: new Date().toISOString() });
       return 'expired';
     });
     if (finalStatus === 'paid') return { state: 'done', cents: o.cents };
-    console.log('[topup] QR expired without a confirmed Bakong payment', { id: ref.id, cents: o.cents, status: finalStatus });
     return { state: 'expired' };
   }
   return { state: 'waiting' };
@@ -411,15 +433,12 @@ async function checkTopup(ref, o) {
 app.get('/api/topup/status/:id', auth, wrap(async (req, res) => {
   pollLimit(req);
   const ref = db.collection('topups').doc(String(req.params.id)), s = await ref.get();
-  if (!s.exists || s.data().uid !== req.user.uid) {
-    console.warn('[topup] status request not found/unauthorized', { id: ref.id });
-    throw bad('Not found', 404);
-  }
+  if (!s.exists || s.data().uid !== req.user.uid) throw bad('Not found', 404);
   res.json(await checkTopup(ref, s.data()));
 }));
 
-// Background re-check: payments that were waiting while Bakong's daily limit was reached get confirmed
-// automatically once Bakong accepts requests again (nobody has to keep the page open).
+// ---------- background jobs ----------
+// 1) Re-check payments that were waiting while Bakong's daily limit was reached.
 async function sweepLimited() {
   if (bakongLimited()) return;
   for (const col of ['topups', 'orders']) {
@@ -432,6 +451,83 @@ async function sweepLimited() {
   }
 }
 setInterval(() => sweepLimited().catch((e) => console.error('[sweep]', String(e?.message || e).slice(0, 180))), 5 * 60 * 1000).unref();
+
+// 2) Unpaid QRs become 'expired' ~10 minutes after creation (every minute). No Bakong call is used here.
+async function expireStale() {
+  for (const col of ['orders', 'topups']) {
+    const snap = await db.collection(col).where('status', '==', 'awaiting_payment').limit(300).get();
+    for (const d of snap.docs) {
+      const x = d.data(), exp = x.payment?.expiresAt;
+      if (!exp || Date.now() < exp + 60000) continue;
+      if (x.needsCheck && Date.now() < exp + LIMIT_HOLD_MS) continue; // may already be paid; wait for the re-check
+      await db.runTransaction(async (t) => {
+        const s = await t.get(d.ref);
+        if (s.data().status === 'awaiting_payment') t.update(d.ref, { status: 'expired', endedAt: new Date().toISOString() });
+      }).catch((e) => console.error('[expire]', d.id, String(e?.message || e).slice(0, 120)));
+    }
+  }
+}
+setInterval(() => expireStale().catch((e) => console.error('[expire]', String(e?.message || e).slice(0, 180))), 60 * 1000).unref();
+
+// ---------- points & spins (server-only: browsers can no longer raise points/spins) ----------
+app.post('/api/points/daily', auth, wrap(async (req, res) => {
+  if (limited('daily:' + req.user.uid, 1, 3000)) throw bad('Slow down', 429);
+  const ref = db.collection('users').doc(req.user.uid);
+  await db.runTransaction(async (t) => {
+    const s = await t.get(ref);
+    if (s.exists && s.data().lastDaily === todayKey()) throw bad('Already claimed today');
+    t.set(ref, { points: FV.increment(DAILY_PTS), lastDaily: todayKey() }, { merge: true });
+  });
+  res.json({ points: DAILY_PTS });
+}));
+
+app.post('/api/points/referral', auth, wrap(async (req, res) => {
+  const uid = req.user.uid, inviter = String(req.body.inviter || '');
+  if (!inviter || inviter === uid || inviter.length > 128) throw bad('Invalid invite');
+  if (limited('ref:' + req.ip, 5, 24 * 3600e3)) throw bad('Too many sign-ups from this network today', 429);
+  const created = new Date((await admin.auth().getUser(uid)).metadata.creationTime).getTime();
+  if (Date.now() - created > 10 * 60 * 1000) throw bad('Invite bonus is only for brand-new accounts');
+  const fref = db.collection('users').doc(uid), iref = db.collection('users').doc(inviter), rref = db.collection('referrals').doc(uid);
+  await db.runTransaction(async (t) => {
+    const [f, i, r] = await Promise.all([t.get(fref), t.get(iref), t.get(rref)]);
+    if (!i.exists) throw bad('Invalid invite');
+    if (r.exists || (f.exists && f.data().referredBy)) throw bad('Invite bonus already used');
+    const credit = (i.data().invited || []).length < REF_MAX;
+    t.set(fref, { points: FV.increment(REF_PTS), referredBy: inviter }, { merge: true });
+    t.set(rref, { inviter, friend: uid, friendName: req.user.name || req.user.email.split('@')[0], at: new Date().toISOString(), credited: true });
+    if (credit) t.set(iref, { points: FV.increment(REF_PTS), invited: FV.arrayUnion(uid) }, { merge: true });
+  });
+  res.json({ points: REF_PTS });
+}));
+
+app.post('/api/spin', auth, wrap(async (req, res) => {
+  const uid = req.user.uid;
+  if (limited('spin:' + uid, 1, 1500)) throw bad('Slow down a little', 429);
+  const cs = await db.collection('config').doc('spin').get(), cfg = cs.exists ? cs.data() : {};
+  if (cfg.enabled === false) throw bad('Spin is turned off');
+  const segs = (Array.isArray(cfg.prizes) ? cfg.prizes : []).filter((p) => Number(p.chance) > 0).map((p) => ({ ...p, win: true, w: Number(p.chance) }));
+  const sum = segs.reduce((s, x) => s + x.w, 0), th = Math.max(0, Math.round((100 - sum) * 100) / 100);
+  if (th > 0 || !segs.length) segs.push({ id: 'thanks', label: 'Thank you!', win: false, w: th > 0 ? th : 100 });
+  let r = (crypto.randomInt(0, 1e9) / 1e9) * segs.reduce((s, x) => s + x.w, 0), idx = segs.length - 1;
+  for (let i = 0; i < segs.length; i++) { r -= segs[i].w; if (r < 0) { idx = i; break; } }
+  const seg = segs[idx];
+  const label = seg.label || (seg.kind === 'points' ? seg.value + ' PTS' : seg.kind === 'rb' ? seg.value + ' Robux Code' : seg.kind === 'gc' ? seg.value + ' Robux Gift Card' : 'Gift');
+  const uref = db.collection('users').doc(uid), oref = db.collection('orders').doc();
+  await db.runTransaction(async (t) => {
+    const s = await t.get(uref);
+    if (Number(s.exists && s.data().spins || 0) < 1) throw bad('No spin chances left');
+    t.update(uref, { spins: FV.increment(-1) });
+    if (!seg.win) return;
+    if (seg.kind === 'points') { t.set(uref, { points: FV.increment(Number(seg.value) || 0) }, { merge: true }); return; }
+    t.set(oref, {
+      uid, userEmail: req.user.email, userName: req.user.name || req.user.email.split('@')[0], type: 'spin', title: '🎡 Spin prize: ' + label,
+      items: [{ name: label, qty: 1, key: String(seg.value || '') }], prize: { kind: seg.kind, value: String(seg.value || ''), label },
+      total: 0, fields: { roblox: '', contact: '', link: '' }, payment: { ref: '', bank: '', note: '', hasImage: false },
+      status: 'pending', date: new Date().toISOString(), delivery: '',
+    });
+  });
+  res.json({ id: seg.id || null, index: idx, win: !!seg.win, kind: seg.kind || null, value: seg.value || null, label });
+}));
 
 // ---------- real supplier stock (needs SUPPLIER_STOCK_URL from the supplier's API page) ----------
 let stockCache = { at: 0, robux: null };
@@ -452,4 +548,4 @@ app.get('/api/stock', wrap(async (req, res) => {
 }));
 
 app.get('/health', (_, res) => res.send('ok'));
-app.listen(E.PORT || 3000, () => console.log('Auto Robux server up | Bakong token configured:', !!String(E.BAKONG_TOKEN || '').trim()));
+app.listen(E.PORT || 3000, () => console.log('Auto Robux server up | Bakong token configured:', !!String(E.BAKONG_TOKEN || '').trim(), '| App Check enforced:', E.ENFORCE_APP_CHECK === '1'));
