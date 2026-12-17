@@ -29,6 +29,14 @@ const wrap = (fn) => (req, res) => fn(req, res).catch((e) => {
 });
 const qrImg = (s) => QRCode.toDataURL(s, { width: 520, margin: 1 });
 const robuxOf = (o) => (o.items || []).reduce((s, i) => s + Number(i.key) * Number(i.qty), 0);
+const ipHash = (req) => crypto.createHash('sha256').update(String(req.ip) + (E.IP_SALT || '')).digest('hex').slice(0, 16);
+const GUEST_MAX_ROBUX = Number(E.GUEST_MAX_ROBUX || 5000);            // max Robux per guest order
+const GUEST_PAID_PER_HOUR = Number(E.GUEST_PAID_PER_HOUR || 3);        // paid guest orders per network per hour
+const GUEST_MAX_SESSIONS = Number(E.GUEST_MAX_SESSIONS_PER_IP || 5);   // guest sessions per network per day
+const guestSessions = new Map();
+setInterval(() => { const n = Date.now(); for (const [ip, m] of guestSessions) { for (const [u, t] of m) if (n - t > 24 * 3600e3) m.delete(u); if (!m.size) guestSessions.delete(ip); } }, 600e3).unref();
+const member = (req, res, next) => (req.guest ? res.status(403).json({ error: 'Please sign in to use this feature' }) : next());
+const maskName = (n) => { n = String(n || ''); return n.length <= 2 ? (n[0] || '?') + '***' : n.slice(0, 2) + '***'; };
 const todayKey = () => new Date(Date.now() + 7 * 3600e3).toISOString().slice(0, 10); // Cambodia day
 
 // ---------- anti-spam ----------
@@ -54,6 +62,13 @@ function slowDown(key, gapFor) {
 }
 function guardNew(req, scope) {
   const uid = req.user.uid;
+  if (req.guest) {   // stricter, network-based limits for guests (they have no account to trace)
+    const ih = ipHash(req), now = Date.now(), sess = guestSessions.get(ih) || new Map();
+    if (!sess.has(uid) && sess.size >= GUEST_MAX_SESSIONS) throw bad('Too many guest sessions from this network. Please sign in to continue.', 429);
+    slowDown(`gq:ip:${ih}`, (n) => (n < 5 ? 5000 : n < 10 ? 30000 : 120000));
+    if (paidRecent(`gorder:${ih}`).length >= GUEST_PAID_PER_HOUR) throw bad('Too many guest purchases from this network. Please sign in to continue.', 429);
+    sess.set(uid, now); guestSessions.set(ih, sess); hits.get(`gq:ip:${ih}`).push(now);
+  }
   // Unlimited QRs, but the more UNPAID QRs someone makes in an hour, the longer the pause between new ones.
   // (Never a hard block; paying successfully resets the user's counter.)
   slowDown(`qr:${uid}`, (n) => (n < 8 ? 3000 : n < 16 ? 10000 : n < 30 ? 30000 : 60000));
@@ -68,7 +83,10 @@ async function auth(req, res, next) {
   try {
     const t = (req.headers.authorization || '').replace(/^Bearer /, '');
     req.user = await admin.auth().verifyIdToken(t);
-    if (!req.user.email) throw new Error('no email');
+    req.guest = req.user.firebase?.sign_in_provider === 'anonymous';
+    if (req.guest) req.user.email = '';
+    else if (!req.user.email) throw new Error('no email');
+    req.user.guest = req.guest;
   } catch { return res.status(401).json({ error: 'Please sign in again' }); }
   // Firebase App Check: set ENFORCE_APP_CHECK=1 on Render once the site key is live in index.html.
   if (E.ENFORCE_APP_CHECK === '1') {
@@ -120,7 +138,7 @@ async function parseOrder(b) {
   return { roblox, items, robux, cents, title: String(b.title || 'Robux ' + robux).slice(0, 80), promo };
 }
 const orderDoc = (u, p, status, extra) => ({
-  uid: u.uid, userEmail: u.email, userName: u.name || u.email.split('@')[0], type: 'robux', title: p.title, items: p.items,
+  uid: u.uid, userEmail: u.email || '', userName: u.name || (u.email ? u.email.split('@')[0] : 'Guest'), guest: !!u.guest, type: 'robux', title: p.title, items: p.items,
   total: p.cents / 100, cents: p.cents, fields: { roblox: p.roblox, contact: '', link: '' }, promo: p.promo,
   payment: { ref: '', bank: '', note: '', hasImage: false }, auto: true, status, date: new Date().toISOString(), delivery: '', ...extra,
 });
@@ -189,6 +207,7 @@ async function bakongPaid(md5, meta = {}) {
     if (shouldLogBakong('budget:' + meta.uid)) console.warn('[bakong] per-user check budget used', { uid: String(meta.uid).slice(0, 8) });
     throw Object.assign(new Error('check budget used'), { budget: true });
   }
+  if (meta.ipHash && limited('bkip:' + meta.ipHash, Number(E.BAKONG_CHECKS_PER_IP_HOUR || 80), 3600e3)) throw Object.assign(new Error('check budget used'), { budget: true });
   bakongCache.set(md5, { at: Date.now(), paid: false });
 
   let r;
@@ -268,9 +287,43 @@ async function creditBack(ref, o, why) {
     t.set(db.collection('balanceTx').doc(), { uid: o.uid, cents: o.cents, kind: 'refund', orderId: ref.id, at: new Date().toISOString() });
     t.update(ref, {
       status: 'rejected', credited: true, supplierError: String(why).slice(0, 300),
-      delivery: `⚠️ We couldn't send your Robux, so $${(o.cents / 100).toFixed(2)} was added to your balance. You can use it on your next order, or chat with us to withdraw it. 💖`,
+      delivery: o.guest
+        ? `💰 We couldn't send your Robux. Your $${(o.cents / 100).toFixed(2)} is recorded as a refund. Because you paid as a guest, please message us on Telegram with this order ID and we will refund you or send the Robux again. 💖`
+        : `💰 Money back: $${(o.cents / 100).toFixed(2)} has been added to your Tinhmk balance because we couldn't deliver your Robux. Use it on your next order, or chat with us to withdraw it. 💖`,
     });
   });
+}
+// Same rewards the admin "Approve" button gives on manual orders: 1 free spin + bonus PTS (from config/shop).
+// Idempotent: safe to call many times (spinGranted / ptsAwarded flags on the order).
+async function rewardOrder(ref) {
+  const ss = await db.collection('config').doc('shop').get(), sh = ss.exists ? ss.data() : {};
+  const min = Number(sh.ptsBonusMin) || 500;
+  const big = sh.ptsBonusBig === undefined || sh.ptsBonusBig === '' ? 100 : Number(sh.ptsBonusBig);
+  const lo = sh.ptsBonusSmall === undefined || sh.ptsBonusSmall === '' ? 50 : Number(sh.ptsBonusSmall);
+  return db.runTransaction(async (t) => {
+    const x = (await t.get(ref)).data();
+    if (!x || x.status !== 'approved' || !x.uid || ['free', 'spin'].includes(x.type)) return null;
+    const upd = {}, inc = {};
+    if (!x.spinGranted) { upd.spinGranted = true; inc.spins = FV.increment(1); }
+    if (!x.ptsAwarded && x.type === 'robux') {
+      const pts = Math.max(0, Math.floor(robuxOf(x) >= min ? big : lo)) || 0;
+      if (pts) { upd.ptsAwarded = pts; inc.points = FV.increment(pts); }
+    }
+    if (!Object.keys(upd).length) return null;
+    t.update(ref, upd);
+    t.set(db.collection('users').doc(x.uid), inc, { merge: true });
+    return { spin: !!upd.spinGranted, pts: upd.ptsAwarded || 0 };
+  });
+}
+const STOCK_RE = new RegExp(E.STOCK_ERROR_REGEX || 'out of stock|insufficient|not enough|no stock|unavailable|stock', 'i');
+const STOCK_WAIT_MS = (Number(E.STOCK_WAIT_HOURS) || 24) * 3600e3;
+async function holdForStock(ref, o, why) {
+  await ref.update({
+    status: 'pending', stockWait: true, stockSince: o.stockSince || new Date().toISOString(),
+    flags: FV.arrayUnion('waiting-stock'), supplierError: String(why).slice(0, 300),
+    delivery: '⏳ Your payment is received, but Robux stock is temporarily out. We will send your Robux automatically as soon as it is back (up to ' + Math.round(STOCK_WAIT_MS / 3600e3) + ' hours). If not, your money is added to your balance. 💖',
+  });
+  return 'review';
 }
 async function review(ref, msg) {
   await ref.update({ status: 'pending', flags: FV.arrayUnion('paid-needs-review'), supplierError: String(msg).slice(0, 400) });
@@ -291,9 +344,11 @@ async function deliver(ref, o) {
       status: 'approved', supplier: body,
       delivery: `✅ Payment received! ${amount.toLocaleString()} Robux will arrive at @${username} within 5–10 minutes. Thank you for shopping with Tinhmk Store! 🎀`,
     });
+    await rewardOrder(ref).catch((e) => console.error('[reward] failed', ref.id, String(e?.message || e).slice(0, 160)));
     return 'done';
   }
   if (r.status >= 400 && r.status < 500 && ![408, 409, 429].includes(r.status)) {
+    if (STOCK_RE.test(JSON.stringify(body))) return holdForStock(ref, o, `supplier ${r.status} ${JSON.stringify(body)}`);
     await creditBack(ref, o, `supplier ${r.status} ${JSON.stringify(body)}`); return 'refunded';
   }
   return review(ref, `supplier ${r.status} ${JSON.stringify(body)}`);
@@ -302,13 +357,16 @@ async function deliver(ref, o) {
 // ---------- pay with Bakong QR ----------
 app.post('/api/pay/create', auth, wrap(async (req, res) => {
   const p = await parseOrder(req.body), uid = req.user.uid;
+  if (req.guest && p.robux > GUEST_MAX_ROBUX) throw bad(`Guests can buy up to ${GUEST_MAX_ROBUX.toLocaleString()} Robux per order. Please sign in for more.`);
   const sig = JSON.stringify([p.items.map((i) => [i.key, i.qty]), p.roblox, p.cents]);
   const reuse = await reuseOrExpire('orders', uid, (x) => x.sig === sig);
   if (reuse) return res.json({ orderId: reuse.id, qr: await qrImg(reuse.data().payment.qrString), expiresAt: reuse.data().payment.expiresAt, limited: bakongLimited() });
   blockIfLimited();
+  const stock = await supplierStock();   // only blocks when the supplier's stock is KNOWN and too low
+  if (stock != null && p.robux > stock) throw bad('Sorry, Robux stock is too low for this amount right now. Please choose a smaller amount or try again later 💖', 409);
   guardNew(req, 'order');
   const ref = db.collection('orders').doc(), k = makeKhqr(p.cents, ref.id.slice(0, 20));
-  await ref.set(orderDoc(req.user, p, 'awaiting_payment', { sig, payment: { ref: '', bank: '', note: '', hasImage: false, ...k } }));
+  await ref.set(orderDoc(req.user, p, 'awaiting_payment', { sig, viewToken: crypto.randomBytes(12).toString('hex'), ipHash: ipHash(req), payment: { ref: '', bank: '', note: '', hasImage: false, ...k } }));
   res.json({ orderId: ref.id, qr: await qrImg(k.qrString), expiresAt: k.expiresAt, limited: bakongLimited() });
 }));
 
@@ -344,7 +402,7 @@ async function checkOrder(ref, o) {
   if (o.status === 'processing') return { state: 'processing' };
   if (o.status !== 'awaiting_payment' || !o.payment?.md5) return { state: 'expired' };
   let paid = false, held = false;
-  try { paid = await bakongPaid(o.payment.md5, { kind: 'robux_order', id: ref.id, expectedCents: o.cents, uid: o.uid, expiresAt: o.payment.expiresAt }); } catch (e) { if (e.budget) held = true; else console.error('[payment] Bakong check failed', { id: ref.id, message: String(e?.message || e).slice(0, 180) }); }
+  try { paid = await bakongPaid(o.payment.md5, { kind: 'robux_order', id: ref.id, expectedCents: o.cents, uid: o.uid, ipHash: o.ipHash, expiresAt: o.payment.expiresAt }); } catch (e) { if (e.budget) held = true; else console.error('[payment] Bakong check failed', { id: ref.id, message: String(e?.message || e).slice(0, 180) }); }
   if (paid) {
     const claimed = await db.runTransaction(async (t) => {
       const x = await t.get(ref);
@@ -352,7 +410,7 @@ async function checkOrder(ref, o) {
       t.update(ref, { status: 'processing', 'payment.paid': true, 'payment.paidAt': new Date().toISOString() });
       return true;
     });
-    if (claimed) { markPaid(o.uid, 'order'); return { state: await deliver(ref, { ...o, status: 'processing' }) }; }
+    if (claimed) { markPaid(o.uid, 'order'); if (o.guest && o.ipHash) markPaid(o.ipHash, 'gorder'); return { state: await deliver(ref, { ...o, status: 'processing' }) }; }
     return { state: 'processing' };
   }
   if ((bakongLimited() || held) && Date.now() < o.payment.expiresAt + LIMIT_HOLD_MS) {
@@ -371,7 +429,7 @@ app.get('/api/pay/status/:id', auth, wrap(async (req, res) => {
 }));
 
 // ---------- pay from balance ----------
-app.post('/api/pay/balance', auth, wrap(async (req, res) => {
+app.post('/api/pay/balance', auth, member, wrap(async (req, res) => {
   const p = await parseOrder(req.body);
   guardNew(req, 'order');
   const bref = db.collection('balances').doc(req.user.uid), ref = db.collection('orders').doc();
@@ -380,14 +438,14 @@ app.post('/api/pay/balance', auth, wrap(async (req, res) => {
     if (have < p.cents) throw bad('Not enough balance');
     t.set(bref, { cents: have - p.cents, updatedAt: new Date().toISOString() }, { merge: true });
     t.set(db.collection('balanceTx').doc(), { uid: req.user.uid, cents: -p.cents, kind: 'spend', orderId: ref.id, at: new Date().toISOString() });
-    t.set(ref, orderDoc(req.user, p, 'processing', { paidWith: 'balance' }));
+    t.set(ref, orderDoc(req.user, p, 'processing', { paidWith: 'balance', viewToken: crypto.randomBytes(12).toString('hex') }));
   });
   markPaid(req.user.uid, 'order');
   res.json({ orderId: ref.id, state: await deliver(ref, (await ref.get()).data()) });
 }));
 
 // ---------- top up balance ----------
-app.post('/api/topup/create', auth, wrap(async (req, res) => {
+app.post('/api/topup/create', auth, member, wrap(async (req, res) => {
   const cents = Math.round(Number(req.body.usd) * 100);
   if (!Number.isFinite(cents) || cents < 100 || cents > 10000) throw bad('Top-up must be $1 to $100');
   const reuse = await reuseOrExpire('topups', req.user.uid, (x) => x.cents === cents);
@@ -455,7 +513,7 @@ async function checkTopup(ref, o) {
   return { state: 'waiting' };
 }
 
-app.get('/api/topup/status/:id', auth, wrap(async (req, res) => {
+app.get('/api/topup/status/:id', auth, member, wrap(async (req, res) => {
   pollLimit(req);
   const ref = db.collection('topups').doc(String(req.params.id)), s = await ref.get();
   if (!s.exists || s.data().uid !== req.user.uid) throw bad('Not found', 404);
@@ -494,8 +552,119 @@ async function expireStale() {
 }
 setInterval(() => expireStale().catch((e) => console.error('[expire]', String(e?.message || e).slice(0, 180))), 60 * 1000).unref();
 
+// One-time fix: give the spin chance / bonus PTS to Bakong orders that were already approved before this update.
+const ADMINS = (E.ADMIN_EMAILS || 'songremie@gmail.com,remiesong@gmail.com').split(',').map((x) => x.trim().toLowerCase());
+app.post('/api/admin/backfill-rewards', auth, wrap(async (req, res) => {
+  if (!req.user.email_verified || !ADMINS.includes(String(req.user.email).toLowerCase())) throw bad('Not allowed', 403);
+  const snap = await db.collection('orders').where('auto', '==', true).where('status', '==', 'approved').limit(500).get();
+  let spins = 0, pts = 0, orders = 0;
+  for (const d of snap.docs) {
+    const x = d.data();
+    if (x.spinGranted && x.ptsAwarded) continue;
+    const r = await rewardOrder(d.ref);
+    if (r) { orders++; spins += r.spin ? 1 : 0; pts += r.pts; }
+  }
+  res.json({ checked: snap.size, fixedOrders: orders, spinsGiven: spins, ptsGiven: pts });
+}));
+
+// Paid orders waiting for stock: retry every 2 min; after STOCK_WAIT_HOURS refund to the customer's balance.
+async function retryStock() {
+  const snap = await db.collection('orders').where('stockWait', '==', true).limit(20).get();
+  for (const d of snap.docs) {
+    const x = d.data();
+    if (x.status !== 'pending') { await d.ref.update({ stockWait: false }); continue; }
+    if (Date.now() - new Date(x.stockSince || x.date).getTime() > STOCK_WAIT_MS) {
+      await d.ref.update({ stockWait: false });
+      await creditBack(d.ref, x, 'stock did not return in time'); continue;
+    }
+    const claimed = await db.runTransaction(async (t) => {
+      const c = (await t.get(d.ref)).data();
+      if (!c || c.status !== 'pending' || !c.stockWait) return false;
+      t.update(d.ref, { status: 'processing', stockWait: false });
+      return true;
+    });
+    if (claimed) await deliver(d.ref, (await d.ref.get()).data()).catch((e) => console.error('[stock retry]', d.id, String(e?.message || e).slice(0, 160)));
+  }
+}
+setInterval(() => retryStock().catch((e) => console.error('[stock retry]', String(e?.message || e).slice(0, 180))), 2 * 60 * 1000).unref();
+
+// ---------- ONE shared checker for all waiting QRs (customers no longer poll Bakong) ----------
+const BAKONG_BATCH_URL = E.BAKONG_BATCH_URL || 'https://api-bakong.nbc.gov.kh/v1/check_transaction_by_md5_list';
+let batchBrokenUntil = 0, lastBatchAt = 0, batchBusy = false;
+async function batchCheck() {
+  if (batchBusy || E.BAKONG_BATCH === '0' || bakongLimited()) return;
+  batchBusy = true;
+  try {
+    const items = [];
+    for (const col of ['orders', 'topups']) {
+      const snap = await db.collection(col).where('status', '==', 'awaiting_payment').limit(100).get();
+      for (const d of snap.docs) { const x = d.data(); if (x.payment?.md5 && Date.now() < x.payment.expiresAt + 60000) items.push({ col, ref: d.ref, x }); }
+    }
+    if (!items.length) return;                                                    // nothing waiting = zero Bakong calls
+    const youngest = Math.min(...items.map((i) => Date.now() - (i.x.payment.expiresAt - WINDOW_MS)));
+    if (youngest > 120000 && Date.now() - lastBatchAt < 30000) return;           // only old QRs left: check every 30 s
+    const token = String(E.BAKONG_TOKEN || '').trim().replace(/^Bearer\s+/i, '').trim();
+    if (!token) return;
+    lastBatchAt = Date.now();
+    const byMd5 = new Map(items.map((i) => [String(i.x.payment.md5).toLowerCase(), i]));
+    let found = null;
+    if (Date.now() >= batchBrokenUntil) {
+      found = [];
+      for (let k = 0; k < items.length; k += 50) {
+        const chunk = items.slice(k, k + 50);
+        const r = await fetch(BAKONG_BATCH_URL, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+          body: JSON.stringify(chunk.map((i) => i.x.payment.md5)), signal: AbortSignal.timeout(10000) });
+        const j = await r.json().catch(() => null);
+        if (j && (Number(j.errorCode) === 17 || /request limit/i.test(String(j.responseMessage || '')))) { bakongBlockedUntil = Date.now() + BAKONG_RETRY_MS; return; }
+        const arr = j && Array.isArray(j.data) ? j.data : (j && j.data == null && Number.isFinite(Number(j.responseCode)) ? [] : null);
+        if (!r.ok || arr === null) { batchBrokenUntil = Date.now() + 10 * 60000; found = null; console.warn('[batch] unsupported reply, using single checks', r.status); break; }
+        for (const t of arr) {
+          const it = byMd5.get(String(t.md5 || '').toLowerCase()), cents = Math.round(Number(t.amount) * 100), cur = String(t.currency || '').toUpperCase();
+          if (it && cents === Number(it.x.cents) && (!cur || cur === 'USD')) { bakongCache.set(it.x.payment.md5, { at: Date.now(), paid: true }); found.push(it); }
+        }
+      }
+    }
+    for (const it of (found == null ? items.slice(0, 5) : found)) {      // confirm + deliver (found ones are already verified)
+      await (it.col === 'topups' ? checkTopup(it.ref, it.x) : checkOrder(it.ref, it.x)).catch((e) => console.error('[batch]', it.ref.id, String(e?.message || e).slice(0, 120)));
+    }
+  } finally { batchBusy = false; }
+}
+setInterval(() => batchCheck().catch((e) => console.error('[batch]', String(e?.message || e).slice(0, 160))), Number(E.BAKONG_BATCH_MS || 15000)).unref();
+
+// ---------- public order status (share link) ----------
+function trackState(o) {
+  if (o.status === 'approved') return 'done';
+  if (o.credited) return 'refunded';
+  if (o.status === 'rejected') return 'rejected';
+  if (o.status === 'processing') return 'sending';
+  if (o.status === 'pending') return o.stockWait ? 'stock' : 'checking';
+  if (o.status === 'awaiting_payment') return o.payment?.expiresAt > Date.now() ? 'waiting' : 'expired';
+  return o.status === 'cancelled' ? 'cancelled' : 'expired';
+}
+app.get('/api/order/track/:id', wrap(async (req, res) => {
+  if (limited('track:' + req.ip, 60, 60000)) throw bad('Too many requests', 429);
+  const k = String(req.query.k || ''), s = await db.collection('orders').doc(String(req.params.id)).get(), o = s.data();
+  if (!s.exists || !o.viewToken || k.length !== o.viewToken.length || !crypto.timingSafeEqual(Buffer.from(k), Buffer.from(o.viewToken))) throw bad('Order not found', 404);
+  res.json({ id: s.id, state: trackState(o), robux: robuxOf(o), usd: Number(o.total) || 0, roblox: maskName(o.fields?.roblox), date: o.date,
+    expiresAt: o.payment?.expiresAt || 0, refundUsd: o.credited ? Number(o.cents) / 100 : 0, guest: !!o.guest });
+}));
+
+// ---------- public reviews (from the 👍 / 😐 / 👎 feedback) ----------
+let revCache = { at: 0, data: null };
+app.get('/api/reviews', wrap(async (req, res) => {
+  if (limited('rev:' + req.ip, 60, 60000)) throw bad('Too many requests', 429);
+  if (Date.now() - revCache.at > 300000) {
+    const snap = await db.collection('feedback').orderBy('at', 'desc').limit(300).get();
+    const all = snap.docs.map((d) => d.data()), good = all.filter((x) => x.choice === 'good'), recent = good.slice(0, 8);
+    const ords = recent.length ? await db.getAll(...recent.map((x) => db.collection('orders').doc(String(x.orderId)))) : [];
+    revCache = { at: Date.now(), data: { total: all.length, good: good.length, percent: all.length ? Math.round((good.length / all.length) * 100) : 0,
+      recent: recent.map((x, i) => ({ name: maskName(String(x.email || '').split('@')[0]) || 'Customer', robux: robuxOf(ords[i]?.data() || {}), at: x.at })) } };
+  }
+  res.json(revCache.data);
+}));
+
 // ---------- points & spins (server-only: browsers can no longer raise points/spins) ----------
-app.post('/api/points/daily', auth, wrap(async (req, res) => {
+app.post('/api/points/daily', auth, member, wrap(async (req, res) => {
   if (limited('daily:' + req.user.uid, 1, 3000)) throw bad('Slow down', 429);
   const ref = db.collection('users').doc(req.user.uid);
   await db.runTransaction(async (t) => {
@@ -506,7 +675,7 @@ app.post('/api/points/daily', auth, wrap(async (req, res) => {
   res.json({ points: DAILY_PTS });
 }));
 
-app.post('/api/points/referral', auth, wrap(async (req, res) => {
+app.post('/api/points/referral', auth, member, wrap(async (req, res) => {
   const uid = req.user.uid, inviter = String(req.body.inviter || '');
   if (!inviter || inviter === uid || inviter.length > 128) throw bad('Invalid invite');
   if (limited('ref:' + req.ip, 5, 24 * 3600e3)) throw bad('Too many sign-ups from this network today', 429);
@@ -525,7 +694,7 @@ app.post('/api/points/referral', auth, wrap(async (req, res) => {
   res.json({ points: REF_PTS });
 }));
 
-app.post('/api/spin', auth, wrap(async (req, res) => {
+app.post('/api/spin', auth, member, wrap(async (req, res) => {
   const uid = req.user.uid;
   if (limited('spin:' + uid, 1, 1500)) throw bad('Slow down a little', 429);
   const cs = await db.collection('config').doc('spin').get(), cfg = cs.exists ? cs.data() : {};
@@ -556,9 +725,8 @@ app.post('/api/spin', auth, wrap(async (req, res) => {
 
 // ---------- real supplier stock (needs SUPPLIER_STOCK_URL from the supplier's API page) ----------
 let stockCache = { at: 0, robux: null };
-app.get('/api/stock', wrap(async (req, res) => {
-  if (limited('stock:' + req.ip, 60, 60000)) return res.status(429).json({ robux: null });
-  if (!E.SUPPLIER_STOCK_URL) return res.json({ robux: null });
+async function supplierStock() {
+  if (!E.SUPPLIER_STOCK_URL) return null;
   if (Date.now() - stockCache.at > 30000) {
     try {
       const r = await fetch(E.SUPPLIER_STOCK_URL, { headers: { Authorization: 'Bearer ' + E.SUPPLIER_API_KEY }, signal: AbortSignal.timeout(8000) });
@@ -569,7 +737,12 @@ app.get('/api/stock', wrap(async (req, res) => {
         ? (E.SUPPLIER_STOCK_UNIT === 'usd' ? Math.floor(v / Number(E.SUPPLIER_USD_PER_ROBUX || 0.009)) : Math.floor(v)) : null };
     } catch { stockCache = { at: Date.now(), robux: null }; }
   }
-  res.json({ robux: stockCache.robux });
+  return stockCache.robux;
+}
+app.get('/api/stock', wrap(async (req, res) => {
+  if (limited('stock:' + req.ip, 60, 60000)) return res.status(429).json({ robux: null });
+  const robux = await supplierStock();
+  res.json({ robux, at: stockCache.robux == null ? 0 : stockCache.at });
 }));
 
 app.get('/health', (_, res) => res.send('ok'));
