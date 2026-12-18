@@ -663,6 +663,43 @@ app.get('/api/reviews', wrap(async (req, res) => {
   res.json(revCache.data);
 }));
 
+// ---------- move a guest's orders / spins / points / refunds into the account they just signed in to ----------
+app.post('/api/account/merge-guest', auth, member, wrap(async (req, res) => {
+  if (limited('merge:' + req.user.uid, 5, 3600e3)) throw bad('Too many attempts', 429);
+  const g = await admin.auth().verifyIdToken(String(req.body.guestToken || '')).catch(() => null);
+  if (!g || g.firebase?.sign_in_provider !== 'anonymous') throw bad('Guest session is not valid');
+  const gu = g.uid, mu = req.user.uid;
+  if (gu === mu) return res.json({ merged: 0, spins: 0, points: 0, cents: 0 });
+  const gref = db.collection('users').doc(gu), mref = db.collection('users').doc(mu);
+  const gb = db.collection('balances').doc(gu), mb = db.collection('balances').doc(mu);
+  let spins = 0, points = 0, cents = 0;
+  await db.runTransaction(async (t) => {
+    const [gs, gbs, mbs] = await Promise.all([t.get(gref), t.get(gb), t.get(mb)]);
+    const gd = gs.exists ? gs.data() : {};
+    if (gd.mergedTo && gd.mergedTo !== mu) throw bad('This guest session was already linked to another account', 409);
+    if (gd.mergedTo === mu) return;                                   // already done: orders below are still re-checked
+    spins = Number(gd.spins || 0); points = Number(gd.points || 0); cents = gbs.exists ? Number(gbs.data().cents || 0) : 0;
+    const inc = {};
+    if (spins > 0) inc.spins = FV.increment(spins);
+    if (points > 0) inc.points = FV.increment(points);
+    if (Object.keys(inc).length) t.set(mref, inc, { merge: true });
+    if (cents > 0) {
+      const now = new Date().toISOString();
+      t.set(mb, { cents: (mbs.exists ? Number(mbs.data().cents || 0) : 0) + cents, updatedAt: now }, { merge: true });
+      t.set(gb, { cents: 0, updatedAt: now }, { merge: true });
+      t.set(db.collection('balanceTx').doc(), { uid: mu, cents, kind: 'merge', from: gu, at: now });
+    }
+    t.set(gref, { mergedTo: mu, spins: 0, points: 0 }, { merge: true });
+  });
+  const snap = await db.collection('orders').where('uid', '==', gu).limit(200).get();
+  if (snap.size) {
+    const batch = db.batch();
+    snap.docs.forEach((d) => batch.update(d.ref, { uid: mu, userEmail: req.user.email, userName: req.user.name || req.user.email.split('@')[0], guest: false, mergedFromGuest: true }));
+    await batch.commit();
+  }
+  res.json({ merged: snap.size, spins, points, cents });
+}));
+
 // ---------- points & spins (server-only: browsers can no longer raise points/spins) ----------
 app.post('/api/points/daily', auth, member, wrap(async (req, res) => {
   if (limited('daily:' + req.user.uid, 1, 3000)) throw bad('Slow down', 429);
