@@ -556,6 +556,7 @@ setInterval(() => expireStale().catch((e) => console.error('[expire]', String(e?
 const ADMINS = (E.ADMIN_EMAILS || 'songremie@gmail.com,remiesong@gmail.com').split(',').map((x) => x.trim().toLowerCase());
 app.post('/api/admin/backfill-rewards', auth, wrap(async (req, res) => {
   if (!req.user.email_verified || !ADMINS.includes(String(req.user.email).toLowerCase())) throw bad('Not allowed', 403);
+  if (req.user.firebase?.sign_in_provider !== 'google.com' || Date.now() / 1000 - Number(req.user.auth_time || 0) > 43200) throw bad('Please sign in again on the admin page', 403);
   const snap = await db.collection('orders').where('auto', '==', true).where('status', '==', 'approved').limit(500).get();
   let spins = 0, pts = 0, orders = 0;
   for (const d of snap.docs) {
