@@ -24,7 +24,7 @@ const DEFAULT_TIERS = [[50, .55], [100, .95], [200, 1.89], [300, 2.69], [400, 3.
 const bgBudgetUsed = () => limited('bg:global', Number(E.BAKONG_BG_CHECKS_PER_HOUR || 30), 3600e3);
 const bad = (m, status = 400) => Object.assign(new Error(m), { status });
 const wrap = (fn) => (req, res) => fn(req, res).catch((e) => {
-  if (e.status) return res.status(e.status).json({ error: e.message });
+  if (e.status) return res.status(e.status).json({ error: e.message, ...(e.extra || {}) });
   console.error(e); res.status(500).json({ error: 'Server error' });
 });
 const qrImg = (s) => QRCode.toDataURL(s, { width: 520, margin: 1 });
@@ -258,6 +258,20 @@ async function bakongPaid(md5, meta = {}) {
 
 // Reuse this user's still-valid unpaid doc (same request). Other unpaid QRs are replaced ('cancelled'),
 // so changing the cart simply gives a fresh QR.
+// Bakong is never asked about a QR once its payment time is over: QR expiry + FINAL_CHECK (default 3 min).
+// The only exception is an order that was flagged needsCheck because Bakong could not be reached in time.
+const FINAL_CHECK_MS = Number(E.FINAL_CHECK_SECONDS || 180) * 1000;
+const stateOfDoc = (o) => (o.status === 'approved' ? { state: 'done' } : o.credited ? { state: 'refunded' }
+  : (o.status === 'pending' && o.payment?.paid) ? { state: 'review' } : o.status === 'processing' ? { state: 'processing' } : { state: 'expired' });
+// Write only if the order is STILL awaiting_payment right now (never overwrite processing / approved / cancelled).
+async function updateIfAwaiting(ref, patch) {
+  return db.runTransaction(async (t) => {
+    const x = await t.get(ref);
+    if (!x.exists || x.data().status !== 'awaiting_payment') return false;
+    t.update(ref, patch);
+    return true;
+  });
+}
 async function reuseOrExpire(col, uid, match) {
   const snap = await db.collection(col).where('uid', '==', uid).where('status', '==', 'awaiting_payment').get();
   let reuse = null;
@@ -270,8 +284,7 @@ async function reuseOrExpire(col, uid, match) {
       if (!young && bgBudgetUsed()) continue;                          // budget used: keep it, the sweeper handles it later
       const r = young ? { state: 'waiting' } : await (col === 'topups' ? checkTopup(d.ref, x) : checkOrder(d.ref, x)).catch(() => ({ state: 'waiting' }));
       if (!['waiting', 'expired'].includes(r.state)) continue;        // paid / being confirmed: leave it alone
-      if ((await d.ref.get()).data().status !== 'awaiting_payment') continue;
-      await d.ref.update({ status: x.payment?.expiresAt > Date.now() ? 'cancelled' : 'expired', cancelReason: 'replaced', endedAt: new Date().toISOString() });
+      await updateIfAwaiting(d.ref, { status: x.payment?.expiresAt > Date.now() ? 'cancelled' : 'expired', cancelReason: 'replaced', endedAt: new Date().toISOString() });
     }
   }
   return reuse;
@@ -395,29 +408,35 @@ app.post('/api/pay/cancel/:id', auth, wrap(async (req, res) => {
   res.json({ ok: true });
 }));
 
-async function checkOrder(ref, o) {
-  if (o.status === 'approved') return { state: 'done' };
-  if (o.credited) return { state: 'refunded' };
-  if (o.status === 'pending' && o.payment?.paid) return { state: 'review' };
-  if (o.status === 'processing') return { state: 'processing' };
-  if (o.status !== 'awaiting_payment' || !o.payment?.md5) return { state: 'expired' };
+async function checkOrder(ref, stale) {
+  const snap = await ref.get();                                     // always judge the LATEST saved order, never a copy from earlier
+  if (!snap.exists) return { state: 'expired' };
+  const o = snap.data();
+  if (o.status !== 'awaiting_payment' || !o.payment?.md5) return stateOfDoc(o);   // approved / processing / cancelled / expired ...: no Bakong request
+  const late = Date.now() > o.payment.expiresAt + FINAL_CHECK_MS && !o.needsCheck;  // payment time is over: stop asking Bakong
   let paid = false, held = false;
-  try { paid = await bakongPaid(o.payment.md5, { kind: 'robux_order', id: ref.id, expectedCents: o.cents, uid: o.uid, ipHash: o.ipHash, expiresAt: o.payment.expiresAt }); } catch (e) { if (e.budget) held = true; else console.error('[payment] Bakong check failed', { id: ref.id, message: String(e?.message || e).slice(0, 180) }); }
+  if (!late) {
+    try { paid = await bakongPaid(o.payment.md5, { kind: 'robux_order', id: ref.id, expectedCents: o.cents, uid: o.uid, ipHash: o.ipHash, expiresAt: o.payment.expiresAt }); }
+    catch (e) { if (e.budget) held = true; else console.error('[payment] Bakong check failed', { id: ref.id, message: String(e?.message || e).slice(0, 180) }); }
+  }
   if (paid) {
-    const claimed = await db.runTransaction(async (t) => {
+    const claimed = await db.runTransaction(async (t) => {          // re-read AFTER the Bakong request, then claim once
       const x = await t.get(ref);
-      if (x.data().status !== 'awaiting_payment') return false;
+      if (!x.exists || x.data().status !== 'awaiting_payment') return false;
       t.update(ref, { status: 'processing', 'payment.paid': true, 'payment.paidAt': new Date().toISOString() });
       return true;
     });
-    if (claimed) { markPaid(o.uid, 'order'); if (o.guest && o.ipHash) markPaid(o.ipHash, 'gorder'); return { state: await deliver(ref, { ...o, status: 'processing' }) }; }
-    return { state: 'processing' };
+    if (claimed) { markPaid(o.uid, 'order'); if (o.guest && o.ipHash) markPaid(o.ipHash, 'gorder'); return { state: await deliver(ref, (await ref.get()).data()) }; }
+    return stateOfDoc((await ref.get()).data() || {});
   }
-  if ((bakongLimited() || held) && Date.now() < o.payment.expiresAt + LIMIT_HOLD_MS) {
-    if (!o.needsCheck) await ref.update({ needsCheck: true, limitedAt: new Date().toISOString() });
+  if ((bakongLimited() || held) && !late && Date.now() < o.payment.expiresAt + LIMIT_HOLD_MS) {
+    await updateIfAwaiting(ref, { needsCheck: true, limitedAt: new Date().toISOString() });
     return { state: 'limited', retryAt: held && !bakongLimited() ? Date.now() + 15 * 60000 : bakongBlockedUntil };
   }
-  if (Date.now() > o.payment.expiresAt + 60000) { await ref.update({ status: 'expired', endedAt: new Date().toISOString() }); return { state: 'expired' }; }
+  if (Date.now() > o.payment.expiresAt + 60000) {
+    if (await updateIfAwaiting(ref, { status: 'expired', endedAt: new Date().toISOString() })) return { state: 'expired' };
+    return stateOfDoc((await ref.get()).data() || {});             // it changed meanwhile (paid / cancelled): report the real state
+  }
   return { state: 'waiting' };
 }
 
@@ -460,14 +479,20 @@ app.post('/api/topup/create', auth, member, wrap(async (req, res) => {
   res.json({ id: ref.id, qr: await qrImg(k.qrString), expiresAt: k.expiresAt, limited: bakongLimited() });
 }));
 
-async function checkTopup(ref, o) {
+async function checkTopup(ref, stale) {
+  const snap = await ref.get();                                     // latest saved top-up, never a stale copy
+  if (!snap.exists) return { state: 'expired' };
+  const o = snap.data();
   if (o.status === 'paid') return { state: 'done', cents: o.cents };
-  if (o.status !== 'awaiting_payment') return { state: 'expired' };
+  if (o.status !== 'awaiting_payment') return { state: 'expired' };   // cancelled / expired: no Bakong request
   if (!o.payment?.md5) throw new Error('Top-up record is missing its KHQR MD5');
+  const late = Date.now() > o.payment.expiresAt + FINAL_CHECK_MS && !o.needsCheck;
 
   let paid = false, held = false;
-  try { paid = await bakongPaid(o.payment.md5, { kind: 'topup', id: ref.id, expectedCents: o.cents, uid: o.uid, expiresAt: o.payment.expiresAt }); }
-  catch (e) { if (e.budget) held = true; else console.error('[topup] Bakong check failed', { id: ref.id, message: String(e?.message || e).slice(0, 180) }); }
+  if (!late) {
+    try { paid = await bakongPaid(o.payment.md5, { kind: 'topup', id: ref.id, expectedCents: o.cents, uid: o.uid, expiresAt: o.payment.expiresAt }); }
+    catch (e) { if (e.budget) held = true; else console.error('[topup] Bakong check failed', { id: ref.id, message: String(e?.message || e).slice(0, 180) }); }
+  }
 
   if (paid) {
     const result = await db.runTransaction(async (t) => {
@@ -494,8 +519,8 @@ async function checkTopup(ref, o) {
     return { state: result.status === 'paid' ? 'done' : 'expired', cents: o.cents };
   }
 
-  if ((bakongLimited() || held) && Date.now() < o.payment.expiresAt + LIMIT_HOLD_MS) {
-    if (!o.needsCheck) await ref.update({ needsCheck: true, limitedAt: new Date().toISOString() });
+  if ((bakongLimited() || held) && !late && Date.now() < o.payment.expiresAt + LIMIT_HOLD_MS) {
+    await updateIfAwaiting(ref, { needsCheck: true, limitedAt: new Date().toISOString() });
     return { state: 'limited', retryAt: held && !bakongLimited() ? Date.now() + 15 * 60000 : bakongBlockedUntil };
   }
   if (Date.now() > o.payment.expiresAt + 60000) {
@@ -602,6 +627,9 @@ async function batchCheck() {
       for (const d of snap.docs) { const x = d.data(); if (x.payment?.md5 && Date.now() < x.payment.expiresAt + 60000) items.push({ col, ref: d.ref, x }); }
     }
     if (!items.length) return;                                                    // nothing waiting = zero Bakong calls
+    const latest = await db.getAll(...items.map((i) => i.ref));                  // re-read right before asking Bakong
+    for (let k = items.length - 1; k >= 0; k--) { const d = latest[k].data(); if (!d || d.status !== 'awaiting_payment') items.splice(k, 1); else items[k].x = d; }
+    if (!items.length) return;
     const youngest = Math.min(...items.map((i) => Date.now() - (i.x.payment.expiresAt - WINDOW_MS)));
     if (youngest > 120000 && Date.now() - lastBatchAt < 30000) return;           // only old QRs left: check every 30 s
     const token = String(E.BAKONG_TOKEN || '').trim().replace(/^Bearer\s+/i, '').trim();
@@ -699,6 +727,130 @@ app.post('/api/account/merge-guest', auth, member, wrap(async (req, res) => {
     await batch.commit();
   }
   res.json({ merged: snap.size, spins, points, cents });
+}));
+
+// ---------- email codes: forgot password / add recovery email ----------
+// Limits are per RECIPIENT email (stored in Firestore, so they survive restarts and cannot be dodged by changing device):
+//   max 5 codes per hour, at least 60 s between codes, each code valid 10 minutes, 5 wrong tries then the code is dead.
+const CODE_MAX_PER_HOUR = 5, CODE_GAP_MS = 60e3, CODE_TTL_MS = 10 * 60e3, CODE_MAX_TRIES = 5;
+const normEmail = (x) => String(x || '').trim().toLowerCase();
+const validEmail = (e) => e.length <= 254 && /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(e) && !e.endsWith('@tinhmk-user.com');
+const codeKey = (kind, email) => crypto.createHash('sha256').update(kind + ':' + email).digest('hex').slice(0, 32);
+const codeSecret = () => { if (!E.RESET_SECRET || String(E.RESET_SECRET).length < 16) throw bad('Email codes are not set up yet. Please contact support.', 503); return E.RESET_SECRET; };
+const codeHash = (kind, email, code) => crypto.createHmac('sha256', codeSecret()).update(kind + ':' + email + ':' + code).digest('hex');
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+async function appCheckGate(req) {
+  if (E.ENFORCE_APP_CHECK !== '1') return;
+  try { await admin.appCheck().verifyToken(String(req.headers['x-firebase-appcheck'] || '')); } catch { throw bad('App check failed. Please refresh the page.', 401); }
+}
+async function sendMail(to, subject, text, html) {
+  if (E.RESEND_API_KEY) {
+    const r = await fetch('https://api.resend.com/emails', { method: 'POST', headers: { Authorization: 'Bearer ' + E.RESEND_API_KEY, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ from: E.MAIL_FROM, to: [to], subject, text, html }), signal: AbortSignal.timeout(10000) });
+    if (!r.ok) throw new Error('mail provider ' + r.status);
+    return;
+  }
+  if (E.SMTP_HOST) {
+    const tr = require('nodemailer').createTransport({ host: E.SMTP_HOST, port: Number(E.SMTP_PORT || 587), secure: E.SMTP_SECURE === '1', auth: { user: E.SMTP_USER, pass: E.SMTP_PASS } });
+    await tr.sendMail({ from: E.MAIL_FROM, to, subject, text, html });
+    return;
+  }
+  throw bad('Email codes are not set up yet. Please contact support.', 503);
+}
+function codeMail(code, purpose) {
+  const en = purpose === 'add' ? 'verify your email' : 'reset your password';
+  const km = purpose === 'add' ? 'ផ្ទៀងផ្ទាត់អ៊ីមែលរបស់អ្នក' : 'កំណត់លេខសម្ងាត់ឡើងវិញ';
+  return {
+    subject: 'Tinhmk Store verification code',
+    text: `Your Tinhmk Store code to ${en}: ${code}\nIt expires in 10 minutes. If you did not ask for it, ignore this email.\n\nលេខកូដរបស់អ្នកដើម្បី${km}៖ ${code}\nវាផុតកំណត់ក្នុងរយៈពេល 10 នាទី។ បើអ្នកមិនបានស្នើសុំ សូមមិនអើពើអ៊ីមែលនេះ។`,
+    html: `<div style="font-family:Arial,sans-serif;max-width:420px;margin:auto;padding:20px;border:2px solid #f9a8d4;border-radius:16px"><h2 style="color:#db2777;margin:0 0 8px">Tinhmk Store</h2><p>Your code to ${en}:</p><p style="font-size:34px;letter-spacing:8px;font-weight:800;color:#be185d;margin:8px 0">${code}</p><p style="color:#6b7280;font-size:13px">It expires in <b>10 minutes</b>. If you did not ask for it, ignore this email.</p><hr style="border:none;border-top:1px solid #fce7f3"><p>លេខកូដរបស់អ្នកដើម្បី${km}៖</p><p style="color:#6b7280;font-size:13px">វាផុតកំណត់ក្នុងរយៈពេល <b>10 នាទី</b>។ បើអ្នកមិនបានស្នើសុំ សូមមិនអើពើអ៊ីមែលនេះ។</p></div>`,
+  };
+}
+// Counts EVERY request for this email (even for unknown addresses, so answers never reveal who has an account).
+async function takeCodeSlot(kind, email, data) {
+  const ref = db.collection('resetCodes').doc(codeKey(kind, email));
+  await db.runTransaction(async (t) => {
+    const s = await t.get(ref), d = s.exists ? s.data() : {}, now = Date.now();
+    const sends = (d.sends || []).filter((x) => now - x < 3600e3);
+    if (sends.length >= CODE_MAX_PER_HOUR) { const w = Math.ceil((sends[0] + 3600e3 - now) / 1000); throw Object.assign(bad(`Too many codes for this email. Please try again in ${Math.ceil(w / 60)} minute(s).`, 429), { extra: { retryAfter: w } }); }
+    const last = sends[sends.length - 1] || 0;
+    if (now - last < CODE_GAP_MS) { const w = Math.ceil((CODE_GAP_MS - (now - last)) / 1000); throw Object.assign(bad(`Please wait ${w}s before asking for another code.`, 429), { extra: { retryAfter: w } }); }
+    sends.push(now);
+    t.set(ref, { sends, ...(data ? { codeHash: data.hash, expiresAt: now + CODE_TTL_MS, tries: 0, uid: data.uid || null } : {}) }, { merge: true });
+  });
+}
+async function checkCode(kind, email, code) {
+  const ref = db.collection('resetCodes').doc(codeKey(kind, email));
+  const r = await db.runTransaction(async (t) => {
+    const s = await t.get(ref), d = s.exists ? s.data() : null;
+    if (!d || !d.codeHash || Date.now() > d.expiresAt || (d.tries || 0) >= CODE_MAX_TRIES) return { r: 'invalid' };
+    const a = Buffer.from(codeHash(kind, email, code)), b = Buffer.from(d.codeHash);
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) { t.update(ref, { tries: (d.tries || 0) + 1 }); return { r: 'wrong' }; }
+    t.update(ref, { codeHash: FV.delete(), expiresAt: 0, tries: 0 });   // single use
+    return { r: 'ok', uid: d.uid || null };
+  });
+  if (r.r === 'wrong') throw bad('That code is not correct.', 400);
+  if (r.r !== 'ok') throw bad('This code is invalid or has expired. Please ask for a new one.', 400);
+  return r;
+}
+function ipGate(req, kind) {
+  if (limited(`rs:gap:${req.ip}`, 1, 3000)) throw bad('Please slow down.', 429);
+  if (limited(`rs:ip:${kind}:${req.ip}`, Number(E.RESET_PER_IP_HOUR || 10), 3600e3)) throw bad('Too many requests from your network. Please try again later.', 429);
+  if (limited('rs:all', Number(E.RESET_GLOBAL_PER_HOUR || 200), 3600e3)) throw bad('Email service is busy. Please try again later.', 429);
+}
+
+// Forgot password, step 1: email a 6-digit code (only to addresses that really have an account).
+app.post('/api/reset/send', wrap(async (req, res) => {
+  await appCheckGate(req); codeSecret();
+  const email = normEmail(req.body.email);
+  if (!validEmail(email)) throw bad('Please enter your real email address.');
+  ipGate(req, 'reset');
+  const user = await admin.auth().getUserByEmail(email).catch(() => null);
+  const code = String(crypto.randomInt(0, 1e6)).padStart(6, '0');
+  const live = !!user && !user.disabled;
+  await takeCodeSlot('reset', email, live ? { hash: codeHash('reset', email, code), uid: user.uid } : null);
+  if (live) { const m = codeMail(code, 'reset'); await sendMail(email, m.subject, m.text, m.html); }
+  else await sleep(250 + crypto.randomInt(0, 250));                    // same speed whether or not the account exists
+  res.json({ ok: true, wait: 60, expiresIn: 600 });
+}));
+// Forgot password, step 2: code + new password.
+app.post('/api/reset/confirm', wrap(async (req, res) => {
+  await appCheckGate(req);
+  ipGate(req, 'confirm');
+  const email = normEmail(req.body.email), code = String(req.body.code || '').trim(), pw = String(req.body.password || '');
+  if (!validEmail(email)) throw bad('Please enter your real email address.');
+  if (!/^\d{6}$/.test(code)) throw bad('Please enter the 6-digit code.');
+  if (pw.length < 6 || pw.length > 128) throw bad('Password must be 6 to 128 characters.');
+  const { uid } = await checkCode('reset', email, code);
+  const user = await admin.auth().getUser(uid).catch(() => null);
+  if (!user || user.disabled || normEmail(user.email) !== email) throw bad('This code is invalid or has expired. Please ask for a new one.');
+  await admin.auth().updateUser(uid, { password: pw });
+  await admin.auth().revokeRefreshTokens(uid);                          // sign out every other device
+  res.json({ ok: true });
+}));
+// Name-only accounts: add + verify a real email by code (needs login).
+app.post('/api/account/email/send', auth, member, wrap(async (req, res) => {
+  await appCheckGate(req); codeSecret();
+  if (!String(req.user.email || '').endsWith('@tinhmk-user.com')) throw bad('This account already has an email.');
+  const email = normEmail(req.body.email);
+  if (!validEmail(email)) throw bad('Please enter a real email address.');
+  ipGate(req, 'add');
+  const taken = await admin.auth().getUserByEmail(email).then(() => true).catch(() => false);
+  const code = String(crypto.randomInt(0, 1e6)).padStart(6, '0');
+  await takeCodeSlot('add', email, taken ? null : { hash: codeHash('add', email, code), uid: req.user.uid });
+  if (!taken) { const m = codeMail(code, 'add'); await sendMail(email, m.subject, m.text, m.html); }
+  res.json({ ok: true, wait: 60, expiresIn: 600 });
+}));
+app.post('/api/account/email/confirm', auth, member, wrap(async (req, res) => {
+  await appCheckGate(req); ipGate(req, 'addc');
+  const email = normEmail(req.body.email), code = String(req.body.code || '').trim();
+  if (!validEmail(email) || !/^\d{6}$/.test(code)) throw bad('Please enter the 6-digit code.');
+  const { uid } = await checkCode('add', email, code);
+  if (uid !== req.user.uid) throw bad('This code is invalid or has expired. Please ask for a new one.');
+  await admin.auth().updateUser(uid, { email, emailVerified: true });
+  await db.collection('users').doc(uid).set({ email }, { merge: true });
+  await admin.auth().revokeRefreshTokens(uid);
+  res.json({ ok: true });
 }));
 
 // ---------- points & spins (server-only: browsers can no longer raise points/spins) ----------
