@@ -736,7 +736,7 @@ const CODE_MAX_PER_HOUR = 5, CODE_GAP_MS = 60e3, CODE_TTL_MS = 10 * 60e3, CODE_M
 const normEmail = (x) => String(x || '').trim().toLowerCase();
 const validEmail = (e) => e.length <= 254 && /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(e) && !e.endsWith('@tinhmk-user.com');
 const codeKey = (kind, email) => crypto.createHash('sha256').update(kind + ':' + email).digest('hex').slice(0, 32);
-const codeSecret = () => { if (!E.RESET_SECRET || String(E.RESET_SECRET).length < 16) throw bad('Email codes are not set up yet. Please contact support.', 503); return E.RESET_SECRET; };
+const codeSecret = () => { if (!E.RESET_SECRET || String(E.RESET_SECRET).length < 16) console.error('[email] RESET_SECRET is missing or shorter than 16 characters (set it on Render > Environment)'); if (!E.RESET_SECRET || String(E.RESET_SECRET).length < 16) throw bad('Email codes are not set up yet. Please contact support.', 503); return E.RESET_SECRET; };
 const codeHash = (kind, email, code) => crypto.createHmac('sha256', codeSecret()).update(kind + ':' + email + ':' + code).digest('hex');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 async function appCheckGate(req) {
@@ -755,6 +755,7 @@ async function sendMail(to, subject, text, html) {
     await tr.sendMail({ from: E.MAIL_FROM, to, subject, text, html });
     return;
   }
+  console.error('[email] no mail provider: set RESEND_API_KEY + MAIL_FROM, or SMTP_HOST/SMTP_USER/SMTP_PASS + MAIL_FROM');
   throw bad('Email codes are not set up yet. Please contact support.', 503);
 }
 function codeMail(code, purpose) {
@@ -936,4 +937,5 @@ app.get('/api/stock', wrap(async (req, res) => {
 }));
 
 app.get('/health', (_, res) => res.send('ok'));
-app.listen(E.PORT || 3000, () => console.log('Auto Robux server up | Bakong token configured:', !!String(E.BAKONG_TOKEN || '').trim(), '| App Check enforced:', E.ENFORCE_APP_CHECK === '1'));
+const emailReady = (E.RESEND_API_KEY || E.SMTP_HOST) && E.MAIL_FROM && String(E.RESET_SECRET || '').length >= 16;
+app.listen(E.PORT || 3000, () => console.log('Email codes ready:', !!emailReady, '| Auto Robux server up | Bakong token configured:', !!String(E.BAKONG_TOKEN || '').trim(), '| App Check enforced:', E.ENFORCE_APP_CHECK === '1'));
