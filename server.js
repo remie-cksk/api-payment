@@ -859,7 +859,7 @@ async function batchCheck() {
         }
       }
     }
-    for (const it of (found == null ? items.slice(0, 2) : found)) {
+    for (const it of (found == null ? pickSingles(items, 2) : found)) {
       await (it.col === 'topups' ? checkTopup(it.ref, it.x) : checkOrder(it.ref, it.x))
         .catch((e) => console.error('[batch]', it.ref.id, String(e?.message || e).slice(0, 120)));
     }
