@@ -165,7 +165,10 @@ const BAKONG_TRANSIENT_BASE_MS = Math.max(10000, (Number(E.BAKONG_TRANSIENT_RETR
 const BAKONG_TRANSIENT_MAX_MS = Math.max(BAKONG_TRANSIENT_BASE_MS, (Number(E.BAKONG_TRANSIENT_MAX_MINUTES) || 15) * 60e3);
 const LIMIT_HOLD_MS = Math.max(48 * 3600e3, BAKONG_LIMIT_RETRY_MS + 2 * 3600e3); // preserve possibly-paid QRs beyond a full quota cooldown
 let bakongBlockedUntil = 0, bakongFailureCount = 0, bakongPauseReason = '';
+// Shared worker state. The batch API can process up to 50 MD5s in one request.
+let batchBrokenUntil = 0, lastBatchAt = 0, batchBusy = false, lastSingleFallbackAt = 0;
 const bakongLimited = () => Date.now() < bakongBlockedUntil;
+const bakongVerificationDelayed = () => bakongLimited() || (E.BAKONG_BATCH !== '0' && Date.now() < batchBrokenUntil);
 function pauseBakong(reason, durationMs) {
   const until = Date.now() + Math.max(1000, durationMs);
   if (until > bakongBlockedUntil) bakongBlockedUntil = until;
@@ -229,11 +232,11 @@ function assertBakongReady() {
   if (!cfg.ready) throw bad('Bakong payments are not configured on the server. Missing: ' + cfg.missing.join(', '), 503);
 }
 const blockIfLimited = () => {
-  if (bakongLimited()) {
+  // Daily quota / temporary network pauses do not stop QR generation. Such orders are
+  // retained for reconciliation. Only auth/config-like failures block taking payment.
+  if (bakongLimited() && ['invalid_token', 'quota_counter_unavailable'].includes(bakongPauseReason)) {
     const retryAfter = Math.max(1, Math.ceil((bakongBlockedUntil - Date.now()) / 1000));
-    const e = bad(['daily_limit', 'daily_budget'].includes(bakongPauseReason)
-      ? "Bakong's daily verification limit was reached. New QR payments are temporarily paused; existing payments will be checked again automatically."
-      : 'Bakong payment verification is temporarily unavailable. Please try again shortly.', 503);
+    const e = bad('Bakong verification is unavailable because the API token or quota counter needs attention. Please use the manual KHQR option or try again later.', 503);
     e.extra = { retryAfter, retryAt: bakongBlockedUntil };
     throw e;
   }
@@ -363,7 +366,7 @@ async function bakongPaid(md5, meta = {}) {
 // Reuse this user's still-valid unpaid doc (same request). Other unpaid QRs are replaced ('cancelled'),
 // so changing the cart simply gives a fresh QR.
 // Bakong is never asked about a QR once its payment time is over: QR expiry + FINAL_CHECK (default 3 min).
-// The only exception is an order that was flagged needsCheck because Bakong could not be reached in time.
+// Exceptions are orders flagged needsCheck or verifyQueued because verification has not yet completed.
 const FINAL_CHECK_MS = Number(E.FINAL_CHECK_SECONDS || 180) * 1000;
 const stateOfDoc = (o) => (o.status === 'approved' ? { state: 'done' } : o.credited ? { state: 'refunded' }
   : (o.status === 'pending' && o.payment?.paid) ? { state: 'review' } : o.status === 'processing' ? { state: 'processing' } : { state: 'expired' });
@@ -382,7 +385,7 @@ async function reuseOrExpire(col, uid, match) {
   for (const d of snap.docs) {
     const x = d.data();
     if (!reuse && match(x) && x.payment?.expiresAt > Date.now()) reuse = d;
-    else if (!x.needsCheck || Date.now() > (x.payment?.expiresAt || 0) + LIMIT_HOLD_MS) {
+    else if (!(x.needsCheck || x.verifyQueued) || Date.now() > (x.payment?.expiresAt || 0) + LIMIT_HOLD_MS) {
       // QR made less than 45 s ago cannot realistically be paid yet: replace it without spending a Bakong check.
       const young = Date.now() - new Date(x.date).getTime() < 45000;
       if (!young && bgBudgetUsed()) continue;                          // budget used: keep it, the sweeper handles it later
@@ -477,15 +480,15 @@ app.post('/api/pay/create', auth, wrap(async (req, res) => {
   if (req.guest && p.robux > GUEST_MAX_ROBUX) throw bad(`Guests can buy up to ${GUEST_MAX_ROBUX.toLocaleString()} Robux per order. Please sign in for more.`);
   const sig = JSON.stringify([p.items.map((i) => [i.key, i.qty]), p.roblox, p.cents]);
   const reuse = await reuseOrExpire('orders', uid, (x) => x.sig === sig);
-  if (reuse) return res.json({ orderId: reuse.id, qr: await qrImg(reuse.data().payment.qrString), expiresAt: reuse.data().payment.expiresAt, limited: bakongLimited() });
+  if (reuse) return res.json({ orderId: reuse.id, qr: await qrImg(reuse.data().payment.qrString), expiresAt: reuse.data().payment.expiresAt, limited: bakongVerificationDelayed() });
   assertBakongReady();
   blockIfLimited();
   const stock = await supplierStock();   // only blocks when the supplier's stock is KNOWN and too low
   if (stock != null && p.robux > stock) throw bad('Sorry, Robux stock is too low for this amount right now. Please choose a smaller amount or try again later 💖', 409);
   guardNew(req, 'order');
   const ref = db.collection('orders').doc(), k = makeKhqr(p.cents, ref.id.slice(0, 20));
-  await ref.set(orderDoc(req.user, p, 'awaiting_payment', { sig, viewToken: crypto.randomBytes(12).toString('hex'), ipHash: ipHash(req), payment: { ref: '', bank: '', note: '', hasImage: false, ...k } }));
-  res.json({ orderId: ref.id, qr: await qrImg(k.qrString), expiresAt: k.expiresAt, limited: bakongLimited() });
+  await ref.set(orderDoc(req.user, p, 'awaiting_payment', { sig, viewToken: crypto.randomBytes(12).toString('hex'), ipHash: ipHash(req), needsCheck: bakongVerificationDelayed(), verifyQueued: E.BAKONG_BATCH !== '0', payment: { ref: '', bank: '', note: '', hasImage: false, ...k } }));
+  res.json({ orderId: ref.id, qr: await qrImg(k.qrString), expiresAt: k.expiresAt, limited: bakongVerificationDelayed() });
 }));
 
 // Customer opened an unpaid order (<10 min) from their profile: show the SAME QR again (free, no new QR).
@@ -494,7 +497,7 @@ app.post('/api/pay/resume/:id', auth, wrap(async (req, res) => {
   const s = await db.collection('orders').doc(String(req.params.id)).get(), o = s.data();
   if (!s.exists || o.uid !== req.user.uid || o.type !== 'robux') throw bad('Order not found', 404);
   if (o.status !== 'awaiting_payment' || !(o.payment?.expiresAt > Date.now())) throw bad('This QR has expired', 410);
-  res.json({ orderId: s.id, qr: await qrImg(o.payment.qrString), expiresAt: o.payment.expiresAt, limited: bakongLimited() });
+  res.json({ orderId: s.id, qr: await qrImg(o.payment.qrString), expiresAt: o.payment.expiresAt, limited: bakongVerificationDelayed() });
 }));
 
 // Customer cancels an unpaid order to change the cart. Checks Bakong first so a just-paid order is never cancelled.
@@ -518,14 +521,14 @@ async function checkOrder(ref, stale, verifyWithBakong = true) {
   if (!snap.exists) return { state: 'expired' };
   const o = snap.data();
   if (o.status !== 'awaiting_payment' || !o.payment?.md5) return stateOfDoc(o);   // approved / processing / cancelled / expired ...: no Bakong request
-  const late = Date.now() > o.payment.expiresAt + FINAL_CHECK_MS && !o.needsCheck;  // payment time is over: stop asking Bakong
+  const late = Date.now() > o.payment.expiresAt + FINAL_CHECK_MS && !o.needsCheck && !o.verifyQueued;  // queued batch checks may still need a final verification
   let paid = false, held = false;
   if (!late && verifyWithBakong) {
     try { paid = await bakongPaid(o.payment.md5, { kind: 'robux_order', id: ref.id, expectedCents: o.cents, uid: o.uid, ipHash: o.ipHash, expiresAt: o.payment.expiresAt }); }
     catch (e) { if (e.budget || e.retryable) held = true; else console.error('[payment] Bakong check failed', { id: ref.id, message: String(e?.message || e).slice(0, 180) }); }
   }
   if (!verifyWithBakong) {
-    if (bakongLimited() || o.needsCheck) return { state: 'limited', retryAt: bakongBlockedUntil || Date.now() + 60000 };
+    if (bakongVerificationDelayed() || o.needsCheck) return { state: 'limited', retryAt: bakongBlockedUntil || batchBrokenUntil || Date.now() + 60000 };
     return { state: 'waiting' };
   }
   if (paid) {
@@ -538,6 +541,9 @@ async function checkOrder(ref, stale, verifyWithBakong = true) {
     if (claimed) { markPaid(o.uid, 'order'); if (o.guest && o.ipHash) markPaid(o.ipHash, 'gorder'); return { state: await deliver(ref, (await ref.get()).data()) }; }
     return stateOfDoc((await ref.get()).data() || {});
   }
+  if (o.needsCheck && !bakongLimited() && !held) {
+    await updateIfAwaiting(ref, { needsCheck: false, verificationRecoveredAt: new Date().toISOString() });
+  }
   if ((bakongLimited() || held) && Date.now() < o.payment.expiresAt + LIMIT_HOLD_MS) {
     await updateIfAwaiting(ref, { needsCheck: true, limitedAt: new Date().toISOString() });
     return { state: 'limited', retryAt: held && !bakongLimited() ? Date.now() + 15 * 60000 : bakongBlockedUntil };
@@ -549,12 +555,13 @@ async function checkOrder(ref, stale, verifyWithBakong = true) {
   return { state: 'waiting' };
 }
 
-// Customer polling reads saved state only; the shared batch worker performs Bakong verification.
+// The explicit customer 'I have paid, check now' action performs one rate-limited MD5 check.
+// Automatic page updates read Firestore; the background worker performs batch checks.
 app.get('/api/pay/status/:id', auth, wrap(async (req, res) => {
   pollLimit(req);
   const ref = db.collection('orders').doc(String(req.params.id)), s = await ref.get();
   if (!s.exists || s.data().uid !== req.user.uid || s.data().type !== 'robux') throw bad('Order not found', 404);
-  res.json(await checkOrder(ref, s.data(), E.BAKONG_BATCH === '0'));
+  res.json(await checkOrder(ref, s.data(), true));
 }));
 
 // ---------- pay from balance ----------
@@ -579,15 +586,15 @@ app.post('/api/topup/create', auth, member, wrap(async (req, res) => {
   if (!Number.isFinite(cents) || cents < 100 || cents > 10000) throw bad('Top-up must be $1 to $100');
   const reuse = await reuseOrExpire('topups', req.user.uid, (x) => x.cents === cents);
   if (reuse) {
-    return res.json({ id: reuse.id, qr: await qrImg(reuse.data().payment.qrString), expiresAt: reuse.data().payment.expiresAt, limited: bakongLimited() });
+    return res.json({ id: reuse.id, qr: await qrImg(reuse.data().payment.qrString), expiresAt: reuse.data().payment.expiresAt, limited: bakongVerificationDelayed() });
   }
   assertBakongReady();
   blockIfLimited();
   guardNew(req, 'topup');
   const ref = db.collection('topups').doc(), k = makeKhqr(cents, ref.id.slice(0, 20));
-  await ref.set({ uid: req.user.uid, cents, status: 'awaiting_payment', date: new Date().toISOString(), payment: k });
+  await ref.set({ uid: req.user.uid, cents, status: 'awaiting_payment', date: new Date().toISOString(), needsCheck: bakongVerificationDelayed(), verifyQueued: E.BAKONG_BATCH !== '0', payment: k });
   console.log('[topup] QR created', { id: ref.id, amount: cents / 100, expiresAt: k.expiresAt, md5Prefix: String(k.md5 || '').slice(0, 8) });
-  res.json({ id: ref.id, qr: await qrImg(k.qrString), expiresAt: k.expiresAt, limited: bakongLimited() });
+  res.json({ id: ref.id, qr: await qrImg(k.qrString), expiresAt: k.expiresAt, limited: bakongVerificationDelayed() });
 }));
 
 async function checkTopup(ref, stale, verifyWithBakong = true) {
@@ -597,7 +604,7 @@ async function checkTopup(ref, stale, verifyWithBakong = true) {
   if (o.status === 'paid') return { state: 'done', cents: o.cents };
   if (o.status !== 'awaiting_payment') return { state: 'expired' };   // cancelled / expired: no Bakong request
   if (!o.payment?.md5) throw new Error('Top-up record is missing its KHQR MD5');
-  const late = Date.now() > o.payment.expiresAt + FINAL_CHECK_MS && !o.needsCheck;
+  const late = Date.now() > o.payment.expiresAt + FINAL_CHECK_MS && !o.needsCheck && !o.verifyQueued;
 
   let paid = false, held = false;
   if (!late && verifyWithBakong) {
@@ -605,7 +612,7 @@ async function checkTopup(ref, stale, verifyWithBakong = true) {
     catch (e) { if (e.budget || e.retryable) held = true; else console.error('[topup] Bakong check failed', { id: ref.id, message: String(e?.message || e).slice(0, 180) }); }
   }
   if (!verifyWithBakong) {
-    if (bakongLimited() || o.needsCheck) return { state: 'limited', retryAt: bakongBlockedUntil || Date.now() + 60000 };
+    if (bakongVerificationDelayed() || o.needsCheck) return { state: 'limited', retryAt: bakongBlockedUntil || batchBrokenUntil || Date.now() + 60000 };
     return { state: 'waiting' };
   }
 
@@ -634,6 +641,9 @@ async function checkTopup(ref, stale, verifyWithBakong = true) {
     return { state: result.status === 'paid' ? 'done' : 'expired', cents: o.cents };
   }
 
+  if (o.needsCheck && !bakongLimited() && !held) {
+    await updateIfAwaiting(ref, { needsCheck: false, verificationRecoveredAt: new Date().toISOString() });
+  }
   if ((bakongLimited() || held) && Date.now() < o.payment.expiresAt + LIMIT_HOLD_MS) {
     await updateIfAwaiting(ref, { needsCheck: true, limitedAt: new Date().toISOString() });
     return { state: 'limited', retryAt: held && !bakongLimited() ? Date.now() + 15 * 60000 : bakongBlockedUntil };
@@ -664,7 +674,8 @@ app.get('/api/topup/status/:id', auth, member, wrap(async (req, res) => {
 // ---------- background jobs ----------
 // 1) Re-check payments that were waiting while Bakong's daily limit was reached.
 async function sweepLimited() {
-  if (bakongLimited()) return;
+  // batchCheck owns reconciliation when enabled; this legacy single-check sweep is only for opt-out mode.
+  if (E.BAKONG_BATCH !== '0' || bakongLimited()) return;
   for (const col of ['topups', 'orders']) {
     const snap = await db.collection(col).where('needsCheck', '==', true).where('status', '==', 'awaiting_payment').limit(10).get();
     for (const d of snap.docs) {
@@ -684,7 +695,7 @@ async function expireStale() {
     for (const d of snap.docs) {
       const x = d.data(), exp = x.payment?.expiresAt;
       if (!exp || Date.now() < exp + 60000) continue;
-      if (x.needsCheck && Date.now() < exp + LIMIT_HOLD_MS) continue; // may already be paid; wait for the re-check
+      if ((x.needsCheck || x.verifyQueued) && Date.now() < exp + LIMIT_HOLD_MS) continue; // may already be paid; let the shared checker reconcile it
       if (++n > 20 || bgBudgetUsed()) return;
       await (col === 'topups' ? checkTopup(d.ref, x) : checkOrder(d.ref, x)) // checks Bakong once, then expires if unpaid
         .catch((e) => console.error('[expire]', d.id, String(e?.message || e).slice(0, 120)));
@@ -732,8 +743,10 @@ setInterval(() => retryStock().catch((e) => console.error('[stock retry]', Strin
 
 // ---------- ONE shared checker for all waiting QRs (customers no longer poll Bakong) ----------
 const BAKONG_BATCH_URL = E.BAKONG_BATCH_URL || 'https://api-bakong.nbc.gov.kh/v1/check_transaction_by_md5_list';
-let batchBrokenUntil = 0, lastBatchAt = 0, batchBusy = false;
 const BAKONG_BATCH_RETRY_MS = Math.max(10 * 60e3, (Number(E.BAKONG_BATCH_RETRY_HOURS) || 6) * 3600e3);
+// Keep roughly 10 daily slots free for manual checks / final reconciliation.
+const BAKONG_BATCH_TARGET_PER_DAY = Math.max(1, BAKONG_CHECKS_PER_DAY - 10);
+const BAKONG_SINGLE_FALLBACK_INTERVAL_MS = Math.max(30 * 60e3, Number(E.BAKONG_SINGLE_FALLBACK_MS) || 30 * 60e3);
 const lastSingle = new Map();
 function pickSingles(items, n) {   // fair rotation: least recently checked first
   if (lastSingle.size > 500) lastSingle.clear();
@@ -761,8 +774,8 @@ async function batchCheck() {
         const x = d.data();
         const withinHold = x.payment?.expiresAt && now < x.payment.expiresAt + LIMIT_HOLD_MS;
         const stillActive = x.payment?.expiresAt && now < x.payment.expiresAt + 60000;
-        // If credentials are missing, mark all recent pending QRs for later reconciliation.
-        if (x.payment?.md5 && withinHold && (!token || stillActive || x.needsCheck)) items.push({ col, ref: d.ref, x });
+        // verifyQueued keeps new 10-minute QRs in the queue until the next quota-safe batch pass.
+        if (x.payment?.md5 && withinHold && (!token || stillActive || x.needsCheck || x.verifyQueued)) items.push({ col, ref: d.ref, x });
       }
     }
     if (!items.length) return;
@@ -779,16 +792,20 @@ async function batchCheck() {
       if (shouldLogBakong('batch-missing-token')) console.error('[batch] missing BAKONG_TOKEN; pending payments held for later verification');
       return;
     }
-    const youngest = Math.min(...items.map((i) => Date.now() - (i.x.payment.expiresAt - WINDOW_MS)));
-    if (youngest > 120000 && Date.now() - lastBatchAt < 30000) return;
-    lastBatchAt = Date.now();
+
     const byMd5 = new Map(items.map((i) => [String(i.x.payment.md5).toLowerCase(), i]));
-    let found = null;
+    let found = null; // null means batch API unavailable; [] means a valid batch reply with no returned matches.
     if (Date.now() >= batchBrokenUntil) {
+      const chunks = Math.ceil(items.length / 50);
+      // A single batch request checks up to 50 MD5 values. Pace calls below the documented
+      // 100/day provider ceiling and leave 10 daily slots for manual/final checks.
+      const quotaGap = Math.ceil(24 * 3600e3 * chunks / BAKONG_BATCH_TARGET_PER_DAY);
+      const minBatchGap = Math.max(20 * 60e3, quotaGap);
+      if (Date.now() - lastBatchAt < minBatchGap) return;
+      lastBatchAt = Date.now();
       found = [];
       for (let k = 0; k < items.length; k += 50) {
         const chunk = items.slice(k, k + 50);
-        let r;
         let hasDailySlot;
         try { hasDailySlot = await reserveBakongCheck(); }
         catch (e) {
@@ -800,10 +817,12 @@ async function batchCheck() {
           await flagBakongItemsForLater(items);
           return;
         }
+        let r;
         try {
           r = await fetch(BAKONG_BATCH_URL, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+            // NBC's MD5-list endpoint expects a JSON array (maximum 50 entries).
             body: JSON.stringify(chunk.map((i) => i.x.payment.md5)),
             signal: AbortSignal.timeout(10000),
           });
@@ -816,52 +835,105 @@ async function batchCheck() {
         const raw = await r.text();
         let j = null;
         try { j = JSON.parse(raw); } catch {}
-        if ((j && (Number(j.errorCode) === 17 || /request limit|daily limit/i.test(String(j.responseMessage || '')))) || r.status === 429) {
+        const responseMessage = String(j?.responseMessage || j?.message || raw || '').slice(0, 180);
+        if ((j && (Number(j.errorCode) === 17 || /request limit|daily limit/i.test(responseMessage))) || r.status === 429) {
           pauseBakongForDailyLimit();
           await flagBakongItemsForLater(items);
           return;
         }
         if (!r.ok && [400, 401, 403, 404, 405].includes(r.status)) {
-          // The LIST endpoint is not available for this token or address. That is not a Bakong outage.
+          // Keep the diagnostic response. A 403 may be token/endpoint permission, not proof
+          // that NBC does not support the documented MD5-list endpoint.
           batchBrokenUntil = Date.now() + BAKONG_BATCH_RETRY_MS;
-          found = null;
-          console.warn('[batch] Bakong list endpoint not available (HTTP ' + r.status + '); using single checks for ' + Math.round(BAKONG_BATCH_RETRY_MS / 3600e3) + 'h');
+          if (found.length === 0) found = null;
+          await flagBakongItemsForLater(items);
+          console.warn('[batch] MD5-list request rejected; using slow single-check fallback', {
+            httpStatus: r.status,
+            errorCode: j?.errorCode == null ? null : Number(j.errorCode),
+            responseCode: j?.responseCode == null ? null : Number(j.responseCode),
+            responseMessage,
+            retryAt: batchBrokenUntil,
+          });
           break;
         }
-        if (!r.ok && (r.status === 429 || r.status >= 500)) {
+        if (!r.ok && r.status >= 500) {
           pauseBakongForTemporaryFailure(`batch_http_${r.status}`);
           await flagBakongItemsForLater(items);
-          if (shouldLogBakong('batch-http')) console.warn('[batch] API temporarily unavailable; pending payments held', { status: r.status, retryAt: bakongBlockedUntil });
+          if (shouldLogBakong('batch-http')) console.warn('[batch] API temporarily unavailable; pending payments held', { status: r.status, retryAt: bakongBlockedUntil, responseMessage });
           return;
         }
-        const arr = j && Array.isArray(j.data)
-          ? j.data
-          : (j && j.data == null && Number.isFinite(Number(j.responseCode)) ? [] : null);
+        const arr = j && Number(j.responseCode) === 0 && Array.isArray(j.data) ? j.data : null;
         if (!r.ok || arr === null) {
           batchBrokenUntil = Date.now() + 10 * 60e3;
-          found = null;
-          console.warn('[batch] batch format unsupported; falling back to limited single checks', r.status);
+          if (found.length === 0) found = null;
+          await flagBakongItemsForLater(items);
+          console.warn('[batch] unexpected MD5-list response; falling back to slow single checks', {
+            httpStatus: r.status, responseCode: j?.responseCode ?? null,
+            errorCode: j?.errorCode ?? null, responseMessage,
+            retryAt: batchBrokenUntil,
+          });
           break;
         }
+
         bakongFailureCount = 0;
         bakongBlockedUntil = 0;
         bakongPauseReason = '';
-        for (const t of arr) {
-          const it = byMd5.get(String(t.md5 || '').toLowerCase());
-          const cents = Math.round(Number(t.amount) * 100);
-          const cur = String(t.currency || '').toUpperCase();
-          const receiver = t.toAccountId && E.BAKONG_ACCOUNT_ID
-            ? String(t.toAccountId).trim().toLowerCase() === String(E.BAKONG_ACCOUNT_ID).trim().toLowerCase() : true;
-          if (it && cents === Number(it.x.cents) && (!cur || cur === 'USD') && receiver) {
-            bakongCache.set(it.x.payment.md5, { at: Date.now(), paid: true });
-            found.push(it);
+        for (const result of arr) {
+          const md5 = String(result.md5 || '').toLowerCase();
+          const it = byMd5.get(md5);
+          if (!it) continue;
+          const status = String(result.status || '').toUpperCase();
+          if (!['SUCCESS', 'NOT_FOUND', 'STATIC_QR', 'FAILED'].includes(status)) continue;
+
+          // NBC nests transaction fields under result.data (not at the result root).
+          const tx = result.data && typeof result.data === 'object' ? result.data : null;
+          const cents = tx?.amount == null ? null : Math.round(Number(tx.amount) * 100);
+          const currency = String(tx?.currency || '').toUpperCase();
+          const receiverMatches = tx?.toAccountId && E.BAKONG_ACCOUNT_ID
+            ? String(tx.toAccountId).trim().toLowerCase() === String(E.BAKONG_ACCOUNT_ID).trim().toLowerCase()
+            : false;
+          const paid = status === 'SUCCESS' && !!tx
+            && cents === Number(it.x.cents)
+            && currency === 'USD'
+            && receiverMatches === true;
+          bakongCache.set(it.x.payment.md5, { at: Date.now(), paid });
+          if (status === 'SUCCESS' && !paid && shouldLogBakong('batch-mismatch:' + md5.slice(0, 8))) {
+            console.warn('[batch] SUCCESS result did not match expected amount/currency/receiver; held for review', {
+              id: it.ref.id, md5Prefix: md5.slice(0, 8), amount: tx?.amount ?? null,
+              currency: currency || null, receiverMatches,
+            });
           }
+          // Process NOT_FOUND too: checkOrder/checkTopup will expire an unpaid QR only
+          // after its final grace window, without making another Bakong request (cached result).
+          found.push(it);
         }
       }
     }
-    for (const it of (found == null ? pickSingles(items, 2) : found)) {
-      await (it.col === 'topups' ? checkTopup(it.ref, it.x) : checkOrder(it.ref, it.x))
-        .catch((e) => console.error('[batch]', it.ref.id, String(e?.message || e).slice(0, 120)));
+
+    let settle = found || [];
+    if (found === null) {
+      // When MD5-list access is rejected, check one order per 30 minutes in fair rotation.
+      // This keeps the fallback from consuming the entire 80-call safety budget in minutes.
+      if (Date.now() - lastSingleFallbackAt >= BAKONG_SINGLE_FALLBACK_INTERVAL_MS) {
+        lastSingleFallbackAt = Date.now();
+        settle = pickSingles(items, 1);
+      }
+    }
+    for (const it of settle) {
+      try {
+        // Keep verifyQueued set while the result is consumed, so an expired QR can
+        // still use the cached Bakong result before its document is marked expired.
+        await (it.col === 'topups' ? checkTopup(it.ref, it.x) : checkOrder(it.ref, it.x));
+        // A valid MD5-list result has now been reconciled. Clear queue flags only
+        // if this document is still unpaid; paid/expired/cancelled records stay untouched.
+        await updateIfAwaiting(it.ref, {
+          verifyQueued: false,
+          needsCheck: false,
+          verificationRecoveredAt: new Date().toISOString(),
+        });
+      } catch (e) {
+        console.error('[batch]', it.ref.id, String(e?.message || e).slice(0, 120));
+      }
     }
   } finally { batchBusy = false; }
 }
@@ -1263,7 +1335,9 @@ app.get('/health/services', (_, res) => {
       paused: bakongLimited(),
       pauseReason: bakongLimited() ? bakongPauseReason : null,
       retryAt: bakongLimited() ? bakongBlockedUntil : null,
+      verificationDelayed: bakongVerificationDelayed(),
       batchEnabled: E.BAKONG_BATCH !== '0',
+      batchRetryAt: Date.now() < batchBrokenUntil ? batchBrokenUntil : null,
     },
   });
 });
@@ -1276,5 +1350,6 @@ app.listen(E.PORT || 3000, () => {
   console.log('[startup] Bakong configured:', bakongStatusAtStart.ready,
     '| missing:', bakongStatusAtStart.missing.join(',') || 'none',
     '| App Check enforced:', E.ENFORCE_APP_CHECK === '1');
+  console.log('[startup] Bakong batch worker tick:', Math.round(BAKONG_BATCH_INTERVAL_MS / 1000) + 's', '| target requests/day:', BAKONG_BATCH_TARGET_PER_DAY, '| single fallback gap:', Math.round(BAKONG_SINGLE_FALLBACK_INTERVAL_MS / 60000) + 'm');
   console.log('[startup] Auto Robux server up');
 });
