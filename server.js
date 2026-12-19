@@ -156,16 +156,86 @@ function makeKhqr(cents, bill) {
 const BAKONG_CHECK_URL = E.BAKONG_CHECK_URL || 'https://api-bakong.nbc.gov.kh/v1/check_transaction_by_md5';
 const bakongLogTimes = new Map();
 
-// ---- Protect Bakong's daily request limit (about 100 checks/day per token) ----
+// ---- Bakong quota protection + outage circuit breaker ----
 const bakongCache = new Map(); // md5 -> { at, paid }: one real Bakong call is shared by every poll of the same QR
-const BAKONG_MIN_GAP = Number(E.BAKONG_MIN_GAP_MS || 12000);
-const BAKONG_RETRY_MS = (Number(E.BAKONG_RETRY_MINUTES) || 15) * 60 * 1000;
-const LIMIT_HOLD_MS = 24 * 3600e3; // while Bakong is limited, keep a possibly-paid QR checkable for this long
-let bakongBlockedUntil = 0;
+const BAKONG_MIN_GAP = Math.max(3000, Number(E.BAKONG_MIN_GAP_MS) || 12000);
+// A confirmed daily-limit response pauses checks for 24 hours by default. Override with BAKONG_LIMIT_RETRY_HOURS.
+const BAKONG_LIMIT_RETRY_MS = Math.max(60 * 60e3, (Number(E.BAKONG_LIMIT_RETRY_HOURS) || 24) * 3600e3);
+const BAKONG_TRANSIENT_BASE_MS = Math.max(10000, (Number(E.BAKONG_TRANSIENT_RETRY_SECONDS) || 60) * 1000);
+const BAKONG_TRANSIENT_MAX_MS = Math.max(BAKONG_TRANSIENT_BASE_MS, (Number(E.BAKONG_TRANSIENT_MAX_MINUTES) || 15) * 60e3);
+const LIMIT_HOLD_MS = Math.max(48 * 3600e3, BAKONG_LIMIT_RETRY_MS + 2 * 3600e3); // preserve possibly-paid QRs beyond a full quota cooldown
+let bakongBlockedUntil = 0, bakongFailureCount = 0, bakongPauseReason = '';
 const bakongLimited = () => Date.now() < bakongBlockedUntil;
+function pauseBakong(reason, durationMs) {
+  const until = Date.now() + Math.max(1000, durationMs);
+  if (until > bakongBlockedUntil) bakongBlockedUntil = until;
+  bakongPauseReason = String(reason || 'temporary_unavailable').slice(0, 80);
+}
+function pauseBakongForDailyLimit() {
+  bakongFailureCount = 0;
+  pauseBakong('daily_limit', BAKONG_LIMIT_RETRY_MS);
+  if (shouldLogBakong('daily-limit')) console.error('[bakong] daily request limit reached; verification paused until', new Date(bakongBlockedUntil).toISOString());
+}
+function pauseBakongForTemporaryFailure(reason) {
+  const exponent = Math.min(bakongFailureCount, 8);
+  const wait = Math.min(BAKONG_TRANSIENT_MAX_MS, BAKONG_TRANSIENT_BASE_MS * (2 ** exponent));
+  bakongFailureCount++;
+  pauseBakong(reason || 'temporary_api_failure', wait);
+}
+const BAKONG_CHECKS_PER_DAY = Math.min(90, Math.max(1, Number(E.BAKONG_CHECKS_PER_DAY) || 80));
+const BAKONG_BATCH_INTERVAL_MS = Math.max(60000, Number(E.BAKONG_BATCH_MS) || 60000);
+function millisecondsUntilCambodiaMidnight() {
+  const shifted = new Date(Date.now() + 7 * 3600e3);
+  const nextLocalDayUtc = Date.UTC(shifted.getUTCFullYear(), shifted.getUTCMonth(), shifted.getUTCDate() + 1) - 7 * 3600e3;
+  return Math.max(60000, nextLocalDayUtc - Date.now());
+}
+// Firestore makes this counter shared across restarts and multiple Render instances.
+// Batch checks count as one Bakong API request, regardless of how many MD5s are in the batch.
+async function reserveBakongCheck() {
+  const ref = db.collection('runtimeLimits').doc('bakongDaily');
+  const day = todayKey();
+  let allowed = false;
+  try {
+    await db.runTransaction(async (t) => {
+      allowed = false; // Firestore may retry a transaction callback after contention.
+      const snap = await t.get(ref);
+      const data = snap.exists ? snap.data() : {};
+      const used = data.day === day ? Math.max(0, Number(data.used || 0)) : 0;
+      if (used >= BAKONG_CHECKS_PER_DAY) return;
+      t.set(ref, { day, used: used + 1, updatedAt: new Date().toISOString() }, { merge: true });
+      allowed = true;
+    });
+  } catch (e) {
+    pauseBakongForTemporaryFailure('quota_counter_unavailable');
+    if (shouldLogBakong('quota-counter')) console.error('[bakong] could not reserve daily request budget; check paused', String(e?.message || e).slice(0, 160));
+    throw Object.assign(new Error('Bakong request budget is temporarily unavailable'), { retryable: true });
+  }
+  if (!allowed) {
+    pauseBakong('daily_budget', millisecondsUntilCambodiaMidnight());
+    if (shouldLogBakong('daily-budget')) console.warn('[bakong] daily safety budget reached; checks paused until Cambodia day resets', new Date(bakongBlockedUntil).toISOString());
+    return false;
+  }
+  return true;
+}
+function bakongConfigStatus() {
+  const missing = [];
+  for (const key of ['BAKONG_TOKEN', 'BAKONG_ACCOUNT_ID', 'MERCHANT_NAME', 'MERCHANT_CITY']) {
+    if (!String(E[key] || '').trim()) missing.push(key);
+  }
+  return { ready: missing.length === 0, missing };
+}
+function assertBakongReady() {
+  const cfg = bakongConfigStatus();
+  if (!cfg.ready) throw bad('Bakong payments are not configured on the server. Missing: ' + cfg.missing.join(', '), 503);
+}
 const blockIfLimited = () => {
-  if (E.BLOCK_NEW_QR_WHEN_LIMITED === '1' && bakongLimited()) {
-    throw bad("Payments are paused for now because Bakong's daily check limit was reached. Please try again later \uD83D\uDC96", 503);
+  if (bakongLimited()) {
+    const retryAfter = Math.max(1, Math.ceil((bakongBlockedUntil - Date.now()) / 1000));
+    const e = bad(['daily_limit', 'daily_budget'].includes(bakongPauseReason)
+      ? "Bakong's daily verification limit was reached. New QR payments are temporarily paused; existing payments will be checked again automatically."
+      : 'Bakong payment verification is temporarily unavailable. Please try again shortly.', 503);
+    e.extra = { retryAfter, retryAt: bakongBlockedUntil };
+    throw e;
   }
 };
 setInterval(() => { const n = Date.now(); for (const [k, v] of bakongCache) if (n - v.at > 3600e3) bakongCache.delete(k); }, 600e3).unref();
@@ -188,27 +258,34 @@ async function bakongPaid(md5, meta = {}) {
   const logKey = `${kind}:${md5Prefix}`;
   const token = String(E.BAKONG_TOKEN || '').trim().replace(/^Bearer\s+/i, '').trim();
   if (!token) {
-    if (shouldLogBakong(logKey)) console.error('[bakong] missing BAKONG_TOKEN', { kind, id, md5Prefix });
-    return false;
+    if (shouldLogBakong('missing-token')) console.error('[bakong] missing BAKONG_TOKEN; payment verification is paused');
+    pauseBakong('missing_token', 15 * 60e3);
+    const e = bad('Bakong verification is not configured. Existing payments are being held safely.', 503);
+    e.retryable = true;
+    throw e;
   }
   if (!md5 || typeof md5 !== 'string') throw new Error('Missing KHQR MD5 for Bakong check');
 
-  // Older QRs are checked less often (after 2 min: every 30 s) to save Bakong's daily quota.
+  // Older QRs are checked less often to conserve Bakong's daily quota.
   const oldQr = meta.expiresAt && Date.now() > meta.expiresAt - WINDOW_MS + 120000;
   const gap = oldQr ? Math.max(BAKONG_MIN_GAP, 30000) : BAKONG_MIN_GAP;
   const cached = bakongCache.get(md5);
   if (cached && (cached.paid || Date.now() - cached.at < gap)) return cached.paid;
-  if (bakongLimited()) {
-    if (shouldLogBakong('limited')) console.warn('[bakong] daily limit reached - checks paused until', new Date(bakongBlockedUntil).toISOString());
-    return false;
-  }
-  // Per-user budget of REAL Bakong calls (QR creation itself never calls Bakong), so nobody can burn the daily quota.
+  if (bakongLimited()) return false;
+
+  // Per-user and per-network budgets prevent a single customer from exhausting the shared token quota.
   if (meta.uid && limited('bk:' + meta.uid, Number(E.BAKONG_CHECKS_PER_USER_HOUR || 40), 3600e3)) {
     if (shouldLogBakong('budget:' + meta.uid)) console.warn('[bakong] per-user check budget used', { uid: String(meta.uid).slice(0, 8) });
     throw Object.assign(new Error('check budget used'), { budget: true });
   }
-  if (meta.ipHash && limited('bkip:' + meta.ipHash, Number(E.BAKONG_CHECKS_PER_IP_HOUR || 80), 3600e3)) throw Object.assign(new Error('check budget used'), { budget: true });
-  bakongCache.set(md5, { at: Date.now(), paid: false });
+  if (meta.ipHash && limited('bkip:' + meta.ipHash, Number(E.BAKONG_CHECKS_PER_IP_HOUR || 80), 3600e3)) {
+    throw Object.assign(new Error('check budget used'), { budget: true });
+  }
+  const hasDailySlot = await reserveBakongCheck();
+  if (!hasDailySlot) {
+    bakongCache.set(md5, { at: Date.now(), paid: false });
+    return false;
+  }
 
   let r;
   try {
@@ -219,38 +296,65 @@ async function bakongPaid(md5, meta = {}) {
       signal: AbortSignal.timeout(10000),
     });
   } catch (e) {
-    if (shouldLogBakong(logKey)) console.error('[bakong] request failed', { kind, id, md5Prefix, message: String(e?.message || e).slice(0, 180) });
-    throw e;
+    pauseBakongForTemporaryFailure('network_failure');
+    if (shouldLogBakong(logKey)) console.error('[bakong] request failed', { kind, id, md5Prefix, retryAt: bakongBlockedUntil, message: String(e?.message || e).slice(0, 180) });
+    bakongCache.set(md5, { at: Date.now(), paid: false });
+    return false;
   }
 
   const raw = await r.text();
   let j = null;
   try { j = JSON.parse(raw); } catch {}
+  const responseCode = Number(j?.responseCode);
+  const errorCode = j?.errorCode == null ? null : Number(j.errorCode);
+  const responseMessage = String(j?.responseMessage || '');
+
+  if (errorCode === 17 || r.status === 429 || /request limit|daily limit/i.test(responseMessage)) {
+    pauseBakongForDailyLimit();
+    bakongCache.set(md5, { at: Date.now(), paid: false });
+    return false;
+  }
+  if (!r.ok || !j) {
+    pauseBakongForTemporaryFailure(r.status === 401 || r.status === 403 ? 'invalid_token' : `http_${r.status || 0}`);
+    if (shouldLogBakong(logKey)) console.warn('[bakong] temporary API error', {
+      kind, id, md5Prefix, httpStatus: r.status,
+      responseMessage: responseMessage.slice(0, 120), retryAt: bakongBlockedUntil,
+    });
+    bakongCache.set(md5, { at: Date.now(), paid: false });
+    return false;
+  }
+
   const data = j?.data && typeof j.data === 'object' ? j.data : null;
   const amount = data?.amount == null ? null : Number(data.amount);
   const amountCents = Number.isFinite(amount) ? Math.round(amount * 100) : null;
-  const amountMatches = meta.expectedCents == null || amountCents == null ? null : amountCents === Number(meta.expectedCents);
+  const amountMatches = meta.expectedCents == null ? amountCents != null : amountCents != null && amountCents === Number(meta.expectedCents);
   const currency = data?.currency == null ? null : String(data.currency).toUpperCase();
   const currencyMatches = currency == null ? null : currency === 'USD';
-  const responseCode = Number(j?.responseCode);
-  const errorCode = j?.errorCode == null ? null : Number(j.errorCode);
   const notFoundYet = responseCode === 1 && errorCode === 1;
-  if (errorCode === 17 || /request limit/i.test(String(j?.responseMessage || ''))) bakongBlockedUntil = Date.now() + BAKONG_RETRY_MS;
-  const paid = r.ok && responseCode === 0 && !!data && amountMatches !== false && currencyMatches !== false;
+
+  // A valid Bakong response (including "not found yet") means the API is reachable again.
+  bakongFailureCount = 0;
+  bakongBlockedUntil = 0;
+  bakongPauseReason = '';
+  const receiverMatches = data?.toAccountId && E.BAKONG_ACCOUNT_ID
+    ? String(data.toAccountId).trim().toLowerCase() === String(E.BAKONG_ACCOUNT_ID).trim().toLowerCase() : null;
+  const paid = r.ok && responseCode === 0 && !!data && amountMatches === true && currencyMatches !== false && receiverMatches !== false;
 
   const details = {
     kind, id, md5Prefix, httpStatus: r.status,
     responseCode: Number.isFinite(responseCode) ? responseCode : null, errorCode,
-    responseMessage: String(j?.responseMessage || (j ? '' : raw.slice(0, 120))).slice(0, 160),
-    hasData: !!data, amount: amountCents == null ? null : amountCents / 100,
+    responseMessage: responseMessage.slice(0, 160), hasData: !!data,
+    amount: amountCents == null ? null : amountCents / 100,
     expectedAmount: meta.expectedCents == null ? null : Number(meta.expectedCents) / 100,
     amountMatches, currency, currencyMatches,
-    receiverMatches: data?.toAccountId && E.BAKONG_ACCOUNT_ID
-      ? String(data.toAccountId).trim().toLowerCase() === String(E.BAKONG_ACCOUNT_ID).trim().toLowerCase() : null,
+    receiverMatches,
   };
   if (paid) console.log('[bakong] PAID', details);
-  else if (!r.ok || !j || (!notFoundYet && responseCode !== 0) || (responseCode === 0 && (!data || amountMatches === false || currencyMatches === false))) {
-    if (shouldLogBakong(logKey)) console.warn('[bakong] API error/rejection', details);
+  else if (!notFoundYet && responseCode !== 0) {
+    pauseBakongForTemporaryFailure('unexpected_api_response');
+    if (shouldLogBakong(logKey)) console.warn('[bakong] unexpected API response', { ...details, retryAt: bakongBlockedUntil });
+  } else if (responseCode === 0 && (!data || amountMatches === false || currencyMatches === false)) {
+    if (shouldLogBakong(logKey)) console.warn('[bakong] transaction response did not match expected payment', details);
   } else if (shouldLogBakong(logKey)) console.log('[bakong] WAITING', details);
   bakongCache.set(md5, { at: Date.now(), paid });
   return paid;
@@ -374,6 +478,7 @@ app.post('/api/pay/create', auth, wrap(async (req, res) => {
   const sig = JSON.stringify([p.items.map((i) => [i.key, i.qty]), p.roblox, p.cents]);
   const reuse = await reuseOrExpire('orders', uid, (x) => x.sig === sig);
   if (reuse) return res.json({ orderId: reuse.id, qr: await qrImg(reuse.data().payment.qrString), expiresAt: reuse.data().payment.expiresAt, limited: bakongLimited() });
+  assertBakongReady();
   blockIfLimited();
   const stock = await supplierStock();   // only blocks when the supplier's stock is KNOWN and too low
   if (stock != null && p.robux > stock) throw bad('Sorry, Robux stock is too low for this amount right now. Please choose a smaller amount or try again later 💖', 409);
@@ -408,16 +513,20 @@ app.post('/api/pay/cancel/:id', auth, wrap(async (req, res) => {
   res.json({ ok: true });
 }));
 
-async function checkOrder(ref, stale) {
+async function checkOrder(ref, stale, verifyWithBakong = true) {
   const snap = await ref.get();                                     // always judge the LATEST saved order, never a copy from earlier
   if (!snap.exists) return { state: 'expired' };
   const o = snap.data();
   if (o.status !== 'awaiting_payment' || !o.payment?.md5) return stateOfDoc(o);   // approved / processing / cancelled / expired ...: no Bakong request
   const late = Date.now() > o.payment.expiresAt + FINAL_CHECK_MS && !o.needsCheck;  // payment time is over: stop asking Bakong
   let paid = false, held = false;
-  if (!late) {
+  if (!late && verifyWithBakong) {
     try { paid = await bakongPaid(o.payment.md5, { kind: 'robux_order', id: ref.id, expectedCents: o.cents, uid: o.uid, ipHash: o.ipHash, expiresAt: o.payment.expiresAt }); }
-    catch (e) { if (e.budget) held = true; else console.error('[payment] Bakong check failed', { id: ref.id, message: String(e?.message || e).slice(0, 180) }); }
+    catch (e) { if (e.budget || e.retryable) held = true; else console.error('[payment] Bakong check failed', { id: ref.id, message: String(e?.message || e).slice(0, 180) }); }
+  }
+  if (!verifyWithBakong) {
+    if (bakongLimited() || o.needsCheck) return { state: 'limited', retryAt: bakongBlockedUntil || Date.now() + 60000 };
+    return { state: 'waiting' };
   }
   if (paid) {
     const claimed = await db.runTransaction(async (t) => {          // re-read AFTER the Bakong request, then claim once
@@ -429,7 +538,7 @@ async function checkOrder(ref, stale) {
     if (claimed) { markPaid(o.uid, 'order'); if (o.guest && o.ipHash) markPaid(o.ipHash, 'gorder'); return { state: await deliver(ref, (await ref.get()).data()) }; }
     return stateOfDoc((await ref.get()).data() || {});
   }
-  if ((bakongLimited() || held) && !late && Date.now() < o.payment.expiresAt + LIMIT_HOLD_MS) {
+  if ((bakongLimited() || held) && Date.now() < o.payment.expiresAt + LIMIT_HOLD_MS) {
     await updateIfAwaiting(ref, { needsCheck: true, limitedAt: new Date().toISOString() });
     return { state: 'limited', retryAt: held && !bakongLimited() ? Date.now() + 15 * 60000 : bakongBlockedUntil };
   }
@@ -440,11 +549,12 @@ async function checkOrder(ref, stale) {
   return { state: 'waiting' };
 }
 
+// Customer polling reads saved state only; the shared batch worker performs Bakong verification.
 app.get('/api/pay/status/:id', auth, wrap(async (req, res) => {
   pollLimit(req);
   const ref = db.collection('orders').doc(String(req.params.id)), s = await ref.get();
   if (!s.exists || s.data().uid !== req.user.uid || s.data().type !== 'robux') throw bad('Order not found', 404);
-  res.json(await checkOrder(ref, s.data()));
+  res.json(await checkOrder(ref, s.data(), E.BAKONG_BATCH === '0'));
 }));
 
 // ---------- pay from balance ----------
@@ -471,6 +581,7 @@ app.post('/api/topup/create', auth, member, wrap(async (req, res) => {
   if (reuse) {
     return res.json({ id: reuse.id, qr: await qrImg(reuse.data().payment.qrString), expiresAt: reuse.data().payment.expiresAt, limited: bakongLimited() });
   }
+  assertBakongReady();
   blockIfLimited();
   guardNew(req, 'topup');
   const ref = db.collection('topups').doc(), k = makeKhqr(cents, ref.id.slice(0, 20));
@@ -479,7 +590,7 @@ app.post('/api/topup/create', auth, member, wrap(async (req, res) => {
   res.json({ id: ref.id, qr: await qrImg(k.qrString), expiresAt: k.expiresAt, limited: bakongLimited() });
 }));
 
-async function checkTopup(ref, stale) {
+async function checkTopup(ref, stale, verifyWithBakong = true) {
   const snap = await ref.get();                                     // latest saved top-up, never a stale copy
   if (!snap.exists) return { state: 'expired' };
   const o = snap.data();
@@ -489,9 +600,13 @@ async function checkTopup(ref, stale) {
   const late = Date.now() > o.payment.expiresAt + FINAL_CHECK_MS && !o.needsCheck;
 
   let paid = false, held = false;
-  if (!late) {
+  if (!late && verifyWithBakong) {
     try { paid = await bakongPaid(o.payment.md5, { kind: 'topup', id: ref.id, expectedCents: o.cents, uid: o.uid, expiresAt: o.payment.expiresAt }); }
-    catch (e) { if (e.budget) held = true; else console.error('[topup] Bakong check failed', { id: ref.id, message: String(e?.message || e).slice(0, 180) }); }
+    catch (e) { if (e.budget || e.retryable) held = true; else console.error('[topup] Bakong check failed', { id: ref.id, message: String(e?.message || e).slice(0, 180) }); }
+  }
+  if (!verifyWithBakong) {
+    if (bakongLimited() || o.needsCheck) return { state: 'limited', retryAt: bakongBlockedUntil || Date.now() + 60000 };
+    return { state: 'waiting' };
   }
 
   if (paid) {
@@ -519,7 +634,7 @@ async function checkTopup(ref, stale) {
     return { state: result.status === 'paid' ? 'done' : 'expired', cents: o.cents };
   }
 
-  if ((bakongLimited() || held) && !late && Date.now() < o.payment.expiresAt + LIMIT_HOLD_MS) {
+  if ((bakongLimited() || held) && Date.now() < o.payment.expiresAt + LIMIT_HOLD_MS) {
     await updateIfAwaiting(ref, { needsCheck: true, limitedAt: new Date().toISOString() });
     return { state: 'limited', retryAt: held && !bakongLimited() ? Date.now() + 15 * 60000 : bakongBlockedUntil };
   }
@@ -538,11 +653,12 @@ async function checkTopup(ref, stale) {
   return { state: 'waiting' };
 }
 
+// Top-up status is also read-only for clients; verification is done by the shared worker.
 app.get('/api/topup/status/:id', auth, member, wrap(async (req, res) => {
   pollLimit(req);
   const ref = db.collection('topups').doc(String(req.params.id)), s = await ref.get();
   if (!s.exists || s.data().uid !== req.user.uid) throw bad('Not found', 404);
-  res.json(await checkTopup(ref, s.data()));
+  res.json(await checkTopup(ref, s.data(), E.BAKONG_BATCH === '0'));
 }));
 
 // ---------- background jobs ----------
@@ -617,23 +733,46 @@ setInterval(() => retryStock().catch((e) => console.error('[stock retry]', Strin
 // ---------- ONE shared checker for all waiting QRs (customers no longer poll Bakong) ----------
 const BAKONG_BATCH_URL = E.BAKONG_BATCH_URL || 'https://api-bakong.nbc.gov.kh/v1/check_transaction_by_md5_list';
 let batchBrokenUntil = 0, lastBatchAt = 0, batchBusy = false;
+async function flagBakongItemsForLater(items) {
+  for (const it of items) {
+    await updateIfAwaiting(it.ref, { needsCheck: true, limitedAt: new Date().toISOString() }).catch((e) => {
+      console.error('[batch] could not preserve pending payment', { id: it.ref.id, message: String(e?.message || e).slice(0, 120) });
+    });
+  }
+}
 async function batchCheck() {
   if (batchBusy || E.BAKONG_BATCH === '0' || bakongLimited()) return;
   batchBusy = true;
   try {
     const items = [];
+    const token = String(E.BAKONG_TOKEN || '').trim().replace(/^Bearer\s+/i, '').trim();
+    const now = Date.now();
     for (const col of ['orders', 'topups']) {
       const snap = await db.collection(col).where('status', '==', 'awaiting_payment').limit(100).get();
-      for (const d of snap.docs) { const x = d.data(); if (x.payment?.md5 && Date.now() < x.payment.expiresAt + 60000) items.push({ col, ref: d.ref, x }); }
+      for (const d of snap.docs) {
+        const x = d.data();
+        const withinHold = x.payment?.expiresAt && now < x.payment.expiresAt + LIMIT_HOLD_MS;
+        const stillActive = x.payment?.expiresAt && now < x.payment.expiresAt + 60000;
+        // If credentials are missing, mark all recent pending QRs for later reconciliation.
+        if (x.payment?.md5 && withinHold && (!token || stillActive || x.needsCheck)) items.push({ col, ref: d.ref, x });
+      }
     }
-    if (!items.length) return;                                                    // nothing waiting = zero Bakong calls
-    const latest = await db.getAll(...items.map((i) => i.ref));                  // re-read right before asking Bakong
-    for (let k = items.length - 1; k >= 0; k--) { const d = latest[k].data(); if (!d || d.status !== 'awaiting_payment') items.splice(k, 1); else items[k].x = d; }
     if (!items.length) return;
+    const latest = await db.getAll(...items.map((i) => i.ref));
+    for (let k = items.length - 1; k >= 0; k--) {
+      const d = latest[k].data();
+      if (!d || d.status !== 'awaiting_payment') items.splice(k, 1);
+      else items[k].x = d;
+    }
+    if (!items.length) return;
+    if (!token) {
+      pauseBakong('missing_token', 15 * 60e3);
+      await flagBakongItemsForLater(items);
+      if (shouldLogBakong('batch-missing-token')) console.error('[batch] missing BAKONG_TOKEN; pending payments held for later verification');
+      return;
+    }
     const youngest = Math.min(...items.map((i) => Date.now() - (i.x.payment.expiresAt - WINDOW_MS)));
-    if (youngest > 120000 && Date.now() - lastBatchAt < 30000) return;           // only old QRs left: check every 30 s
-    const token = String(E.BAKONG_TOKEN || '').trim().replace(/^Bearer\s+/i, '').trim();
-    if (!token) return;
+    if (youngest > 120000 && Date.now() - lastBatchAt < 30000) return;
     lastBatchAt = Date.now();
     const byMd5 = new Map(items.map((i) => [String(i.x.payment.md5).toLowerCase(), i]));
     let found = null;
@@ -641,24 +780,77 @@ async function batchCheck() {
       found = [];
       for (let k = 0; k < items.length; k += 50) {
         const chunk = items.slice(k, k + 50);
-        const r = await fetch(BAKONG_BATCH_URL, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-          body: JSON.stringify(chunk.map((i) => i.x.payment.md5)), signal: AbortSignal.timeout(10000) });
-        const j = await r.json().catch(() => null);
-        if (j && (Number(j.errorCode) === 17 || /request limit/i.test(String(j.responseMessage || '')))) { bakongBlockedUntil = Date.now() + BAKONG_RETRY_MS; return; }
-        const arr = j && Array.isArray(j.data) ? j.data : (j && j.data == null && Number.isFinite(Number(j.responseCode)) ? [] : null);
-        if (!r.ok || arr === null) { batchBrokenUntil = Date.now() + 10 * 60000; found = null; console.warn('[batch] unsupported reply, using single checks', r.status); break; }
+        let r;
+        let hasDailySlot;
+        try { hasDailySlot = await reserveBakongCheck(); }
+        catch (e) {
+          await flagBakongItemsForLater(items);
+          if (shouldLogBakong('batch-budget-store')) console.warn('[batch] unable to reserve daily check budget; pending payments held');
+          return;
+        }
+        if (!hasDailySlot) {
+          await flagBakongItemsForLater(items);
+          return;
+        }
+        try {
+          r = await fetch(BAKONG_BATCH_URL, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+            body: JSON.stringify(chunk.map((i) => i.x.payment.md5)),
+            signal: AbortSignal.timeout(10000),
+          });
+        } catch (e) {
+          pauseBakongForTemporaryFailure('batch_network_failure');
+          await flagBakongItemsForLater(items);
+          if (shouldLogBakong('batch-network')) console.warn('[batch] request failed; pending payments held', String(e?.message || e).slice(0, 140));
+          return;
+        }
+        const raw = await r.text();
+        let j = null;
+        try { j = JSON.parse(raw); } catch {}
+        if ((j && (Number(j.errorCode) === 17 || /request limit|daily limit/i.test(String(j.responseMessage || '')))) || r.status === 429) {
+          pauseBakongForDailyLimit();
+          await flagBakongItemsForLater(items);
+          return;
+        }
+        if (!r.ok && (r.status === 429 || r.status >= 500 || r.status === 401 || r.status === 403)) {
+          pauseBakongForTemporaryFailure(r.status === 401 || r.status === 403 ? 'batch_invalid_token' : `batch_http_${r.status}`);
+          await flagBakongItemsForLater(items);
+          if (shouldLogBakong('batch-http')) console.warn('[batch] API temporarily unavailable; pending payments held', { status: r.status, retryAt: bakongBlockedUntil });
+          return;
+        }
+        const arr = j && Array.isArray(j.data)
+          ? j.data
+          : (j && j.data == null && Number.isFinite(Number(j.responseCode)) ? [] : null);
+        if (!r.ok || arr === null) {
+          batchBrokenUntil = Date.now() + 10 * 60e3;
+          found = null;
+          console.warn('[batch] batch format unsupported; falling back to limited single checks', r.status);
+          break;
+        }
+        bakongFailureCount = 0;
+        bakongBlockedUntil = 0;
+        bakongPauseReason = '';
         for (const t of arr) {
-          const it = byMd5.get(String(t.md5 || '').toLowerCase()), cents = Math.round(Number(t.amount) * 100), cur = String(t.currency || '').toUpperCase();
-          if (it && cents === Number(it.x.cents) && (!cur || cur === 'USD')) { bakongCache.set(it.x.payment.md5, { at: Date.now(), paid: true }); found.push(it); }
+          const it = byMd5.get(String(t.md5 || '').toLowerCase());
+          const cents = Math.round(Number(t.amount) * 100);
+          const cur = String(t.currency || '').toUpperCase();
+          const receiver = t.toAccountId && E.BAKONG_ACCOUNT_ID
+            ? String(t.toAccountId).trim().toLowerCase() === String(E.BAKONG_ACCOUNT_ID).trim().toLowerCase() : true;
+          if (it && cents === Number(it.x.cents) && (!cur || cur === 'USD') && receiver) {
+            bakongCache.set(it.x.payment.md5, { at: Date.now(), paid: true });
+            found.push(it);
+          }
         }
       }
     }
-    for (const it of (found == null ? items.slice(0, 5) : found)) {      // confirm + deliver (found ones are already verified)
-      await (it.col === 'topups' ? checkTopup(it.ref, it.x) : checkOrder(it.ref, it.x)).catch((e) => console.error('[batch]', it.ref.id, String(e?.message || e).slice(0, 120)));
+    for (const it of (found == null ? items.slice(0, 2) : found)) {
+      await (it.col === 'topups' ? checkTopup(it.ref, it.x) : checkOrder(it.ref, it.x))
+        .catch((e) => console.error('[batch]', it.ref.id, String(e?.message || e).slice(0, 120)));
     }
   } finally { batchBusy = false; }
 }
-setInterval(() => batchCheck().catch((e) => console.error('[batch]', String(e?.message || e).slice(0, 160))), Number(E.BAKONG_BATCH_MS || 15000)).unref();
+setInterval(() => batchCheck().catch((e) => console.error('[batch]', String(e?.message || e).slice(0, 160))), BAKONG_BATCH_INTERVAL_MS).unref();
 
 // ---------- public order status (share link) ----------
 function trackState(o) {
@@ -736,27 +928,104 @@ const CODE_MAX_PER_HOUR = 5, CODE_GAP_MS = 60e3, CODE_TTL_MS = 10 * 60e3, CODE_M
 const normEmail = (x) => String(x || '').trim().toLowerCase();
 const validEmail = (e) => e.length <= 254 && /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(e) && !e.endsWith('@tinhmk-user.com');
 const codeKey = (kind, email) => crypto.createHash('sha256').update(kind + ':' + email).digest('hex').slice(0, 32);
-const codeSecret = () => { if (!E.RESET_SECRET || String(E.RESET_SECRET).length < 16) console.error('[email] RESET_SECRET is missing or shorter than 16 characters (set it on Render > Environment)'); if (!E.RESET_SECRET || String(E.RESET_SECRET).length < 16) throw bad('Email codes are not set up yet. Please contact support.', 503); return E.RESET_SECRET; };
+const RESET_SECRET_MIN_LENGTH = 32;
+const emailLogTimes = new Map();
+function shouldLogEmail(key) {
+  const now = Date.now(), previous = emailLogTimes.get(key) || 0;
+  if (now - previous < 60000) return false;
+  emailLogTimes.set(key, now);
+  if (emailLogTimes.size > 200) for (const [k, at] of emailLogTimes) if (now - at > 3600e3) emailLogTimes.delete(k);
+  return true;
+}
+function emailConfigStatus() {
+  const hasSecret = String(E.RESET_SECRET || '').length >= RESET_SECRET_MIN_LENGTH;
+  const hasFrom = !!String(E.MAIL_FROM || '').trim();
+  const resendReady = !!String(E.RESEND_API_KEY || '').trim() && hasFrom;
+  let nodemailerReady = true;
+  try { require.resolve('nodemailer'); } catch { nodemailerReady = false; }
+  const smtpConfigured = !!String(E.SMTP_HOST || '').trim() && !!String(E.SMTP_USER || '').trim()
+    && !!String(E.SMTP_PASS || '').trim() && hasFrom;
+  const smtpReady = smtpConfigured && nodemailerReady;
+  const providers = [];
+  if (resendReady) providers.push('resend');
+  if (smtpReady) providers.push('smtp');
+  const missing = [];
+  if (!hasSecret) missing.push('RESET_SECRET (minimum 32 characters)');
+  if (!hasFrom) missing.push('MAIL_FROM');
+  if (!resendReady && !smtpReady) {
+    if (!String(E.RESEND_API_KEY || '').trim() && !String(E.SMTP_HOST || '').trim()) missing.push('RESEND_API_KEY or SMTP_HOST');
+    if (String(E.SMTP_HOST || '').trim() && (!String(E.SMTP_USER || '').trim() || !String(E.SMTP_PASS || '').trim())) missing.push('SMTP_USER and SMTP_PASS');
+    if (smtpConfigured && !nodemailerReady) missing.push('nodemailer package (npm install nodemailer)');
+  }
+  return { ready: hasSecret && hasFrom && providers.length > 0, hasSecret, hasFrom, providers, missing };
+}
+function assertEmailReady() {
+  const status = emailConfigStatus();
+  if (!status.hasSecret) throw bad('Email codes are not configured: set RESET_SECRET to a random value of at least 32 characters.', 503);
+  if (!status.hasFrom) throw bad('Email delivery is not configured: set MAIL_FROM to a verified sender address.', 503);
+  if (!status.providers.length) throw bad('Email delivery is not configured: set RESEND_API_KEY, or configure SMTP_HOST, SMTP_USER and SMTP_PASS.', 503);
+}
+const codeSecret = () => {
+  if (String(E.RESET_SECRET || '').length < RESET_SECRET_MIN_LENGTH) {
+    if (shouldLogEmail('email-secret-missing')) console.error('[email] RESET_SECRET is missing or shorter than 32 characters; set it in Render Environment');
+    throw bad('Email codes are not configured: set RESET_SECRET to a random value of at least 32 characters.', 503);
+  }
+  return E.RESET_SECRET;
+};
 const codeHash = (kind, email, code) => crypto.createHmac('sha256', codeSecret()).update(kind + ':' + email + ':' + code).digest('hex');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 async function appCheckGate(req) {
   if (E.ENFORCE_APP_CHECK !== '1') return;
-  try { await admin.appCheck().verifyToken(String(req.headers['x-firebase-appcheck'] || '')); } catch { throw bad('App check failed. Please refresh the page.', 401); }
+  try { await admin.appCheck().verifyToken(String(req.headers['x-firebase-appcheck'] || '')); }
+  catch { throw bad('App check failed. Please refresh the page.', 401); }
 }
 async function sendMail(to, subject, text, html) {
-  if (E.RESEND_API_KEY) {
-    const r = await fetch('https://api.resend.com/emails', { method: 'POST', headers: { Authorization: 'Bearer ' + E.RESEND_API_KEY, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ from: E.MAIL_FROM, to: [to], subject, text, html }), signal: AbortSignal.timeout(10000) });
-    if (!r.ok) throw new Error('mail provider ' + r.status);
-    return;
+  assertEmailReady();
+  const cfg = emailConfigStatus();
+  const failures = [];
+  for (const provider of cfg.providers) {
+    try {
+      if (provider === 'resend') {
+        const r = await fetch('https://api.resend.com/emails', {
+          method: 'POST',
+          headers: { Authorization: 'Bearer ' + E.RESEND_API_KEY, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ from: E.MAIL_FROM, to: [to], subject, text, html }),
+          signal: AbortSignal.timeout(15000),
+        });
+        const body = await r.text();
+        if (!r.ok) throw new Error(`Resend HTTP ${r.status}: ${body.slice(0, 180)}`);
+        console.log('[email] verification email sent via Resend');
+        return 'resend';
+      }
+      if (provider === 'smtp') {
+        let nodemailer;
+        try { nodemailer = require('nodemailer'); }
+        catch { throw new Error('SMTP is configured but nodemailer is not installed. Run: npm install nodemailer'); }
+        const port = Number(E.SMTP_PORT || 587);
+        const tr = nodemailer.createTransport({
+          host: E.SMTP_HOST,
+          port,
+          secure: E.SMTP_SECURE === '1' || port === 465,
+          auth: { user: E.SMTP_USER, pass: E.SMTP_PASS },
+          connectionTimeout: 10000,
+          greetingTimeout: 10000,
+          socketTimeout: 15000,
+        });
+        await tr.sendMail({ from: E.MAIL_FROM, to, subject, text, html });
+        tr.close();
+        console.log('[email] verification email sent via SMTP');
+        return 'smtp';
+      }
+    } catch (e) {
+      const message = String(e?.message || e).slice(0, 220);
+      failures.push({ provider, message });
+      console.error(`[email] ${provider} delivery failed:`, message);
+    }
   }
-  if (E.SMTP_HOST) {
-    const tr = require('nodemailer').createTransport({ host: E.SMTP_HOST, port: Number(E.SMTP_PORT || 587), secure: E.SMTP_SECURE === '1', auth: { user: E.SMTP_USER, pass: E.SMTP_PASS } });
-    await tr.sendMail({ from: E.MAIL_FROM, to, subject, text, html });
-    return;
-  }
-  console.error('[email] no mail provider: set RESEND_API_KEY + MAIL_FROM, or SMTP_HOST/SMTP_USER/SMTP_PASS + MAIL_FROM');
-  throw bad('Email codes are not set up yet. Please contact support.', 503);
+  console.error('[email] all configured email providers failed', failures.map((x) => x.provider));
+  const error = bad('We could not send the email right now. Please check the email provider configuration and try again.', 503);
+  error.extra = { retryAfter: 60 };
+  throw error;
 }
 function codeMail(code, purpose) {
   const en = purpose === 'add' ? 'verify your email' : 'reset your password';
@@ -811,14 +1080,22 @@ function ipGate(req, kind) {
   if (limited(`rs:ip:${kind}:${req.ip}`, Number(E.RESET_PER_IP_HOUR || 10), 3600e3)) throw bad('Too many requests from your network. Please try again later.', 429);
   if (limited('rs:all', Number(E.RESET_GLOBAL_PER_HOUR || 200), 3600e3)) throw bad('Email service is busy. Please try again later.', 429);
 }
+async function getAuthUserByEmailOrNull(email) {
+  try { return await admin.auth().getUserByEmail(email); }
+  catch (e) {
+    if (e?.code === 'auth/user-not-found') return null;
+    console.error('[auth] email lookup failed:', String(e?.code || e?.message || e).slice(0, 160));
+    throw bad('Account service is temporarily unavailable. Please try again shortly.', 503);
+  }
+}
 
 // Forgot password, step 1: email a 6-digit code (only to addresses that really have an account).
 app.post('/api/reset/send', wrap(async (req, res) => {
-  await appCheckGate(req); codeSecret();
+  await appCheckGate(req); assertEmailReady(); codeSecret();
   const email = normEmail(req.body.email);
   if (!validEmail(email)) throw bad('Please enter your real email address.');
   ipGate(req, 'reset');
-  const user = await admin.auth().getUserByEmail(email).catch(() => null);
+  const user = await getAuthUserByEmailOrNull(email);
   const code = String(crypto.randomInt(0, 1e6)).padStart(6, '0');
   const live = !!user && !user.disabled;
   await takeCodeSlot('reset', email, live ? { hash: codeHash('reset', email, code), uid: user.uid } : null);
@@ -835,7 +1112,15 @@ app.post('/api/reset/confirm', wrap(async (req, res) => {
   if (!/^\d{6}$/.test(code)) throw bad('Please enter the 6-digit code.');
   if (pw.length < 6 || pw.length > 128) throw bad('Password must be 6 to 128 characters.');
   const { uid } = await checkCode('reset', email, code);
-  const user = await admin.auth().getUser(uid).catch(() => null);
+  let user;
+  try { user = await admin.auth().getUser(uid); }
+  catch (e) {
+    if (e?.code === 'auth/user-not-found') user = null;
+    else {
+      console.error('[auth] reset confirmation lookup failed:', String(e?.code || e?.message || e).slice(0, 160));
+      throw bad('Account service is temporarily unavailable. Please try again shortly.', 503);
+    }
+  }
   if (!user || user.disabled || normEmail(user.email) !== email) throw bad('This code is invalid or has expired. Please ask for a new one.');
   await admin.auth().updateUser(uid, { password: pw });
   await admin.auth().revokeRefreshTokens(uid);                          // sign out every other device
@@ -843,12 +1128,13 @@ app.post('/api/reset/confirm', wrap(async (req, res) => {
 }));
 // Name-only accounts: add + verify a real email by code (needs login).
 app.post('/api/account/email/send', auth, member, wrap(async (req, res) => {
-  await appCheckGate(req); codeSecret();
+  await appCheckGate(req); assertEmailReady(); codeSecret();
   if (!String(req.user.email || '').endsWith('@tinhmk-user.com')) throw bad('This account already has an email.');
   const email = normEmail(req.body.email);
   if (!validEmail(email)) throw bad('Please enter a real email address.');
   ipGate(req, 'add');
-  const taken = await admin.auth().getUserByEmail(email).then(() => true).catch(() => false);
+  const existingEmailUser = await getAuthUserByEmailOrNull(email);
+  const taken = !!existingEmailUser;
   const code = String(crypto.randomInt(0, 1e6)).padStart(6, '0');
   await takeCodeSlot('add', email, taken ? null : { hash: codeHash('add', email, code), uid: req.user.uid });
   if (!taken) await sendMailOrRelease('add', email, codeMail(code, 'add'));
@@ -949,5 +1235,31 @@ app.get('/api/stock', wrap(async (req, res) => {
 }));
 
 app.get('/health', (_, res) => res.send('ok'));
-const emailReady = (E.RESEND_API_KEY || E.SMTP_HOST) && E.MAIL_FROM && String(E.RESET_SECRET || '').length >= 16;
-app.listen(E.PORT || 3000, () => console.log('Email codes ready:', !!emailReady, '| Auto Robux server up | Bakong token configured:', !!String(E.BAKONG_TOKEN || '').trim(), '| App Check enforced:', E.ENFORCE_APP_CHECK === '1'));
+app.get('/health/services', (_, res) => {
+  const email = emailConfigStatus();
+  const bakong = bakongConfigStatus();
+  res.set('Cache-Control', 'no-store');
+  res.json({
+    server: 'ok',
+    email: { ready: email.ready, providers: email.providers, missing: email.missing },
+    bakong: {
+      configured: bakong.ready,
+      missing: bakong.missing,
+      paused: bakongLimited(),
+      pauseReason: bakongLimited() ? bakongPauseReason : null,
+      retryAt: bakongLimited() ? bakongBlockedUntil : null,
+      batchEnabled: E.BAKONG_BATCH !== '0',
+    },
+  });
+});
+const emailStatusAtStart = emailConfigStatus();
+const bakongStatusAtStart = bakongConfigStatus();
+app.listen(E.PORT || 3000, () => {
+  console.log('[startup] Email codes ready:', emailStatusAtStart.ready,
+    '| providers:', emailStatusAtStart.providers.join(',') || 'none',
+    '| missing:', emailStatusAtStart.missing.join(',') || 'none');
+  console.log('[startup] Bakong configured:', bakongStatusAtStart.ready,
+    '| missing:', bakongStatusAtStart.missing.join(',') || 'none',
+    '| App Check enforced:', E.ENFORCE_APP_CHECK === '1');
+  console.log('[startup] Auto Robux server up');
+});
