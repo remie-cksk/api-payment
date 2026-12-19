@@ -733,6 +733,14 @@ setInterval(() => retryStock().catch((e) => console.error('[stock retry]', Strin
 // ---------- ONE shared checker for all waiting QRs (customers no longer poll Bakong) ----------
 const BAKONG_BATCH_URL = E.BAKONG_BATCH_URL || 'https://api-bakong.nbc.gov.kh/v1/check_transaction_by_md5_list';
 let batchBrokenUntil = 0, lastBatchAt = 0, batchBusy = false;
+const BAKONG_BATCH_RETRY_MS = Math.max(10 * 60e3, (Number(E.BAKONG_BATCH_RETRY_HOURS) || 6) * 3600e3);
+const lastSingle = new Map();
+function pickSingles(items, n) {   // fair rotation: least recently checked first
+  if (lastSingle.size > 500) lastSingle.clear();
+  return items.slice().sort((a, b) => (lastSingle.get(a.ref.id) || 0) - (lastSingle.get(b.ref.id) || 0) || b.x.payment.expiresAt - a.x.payment.expiresAt)
+    .slice(0, n).map((it) => { lastSingle.set(it.ref.id, Date.now()); return it; });
+}
+const batchDown = () => E.BAKONG_BATCH === '0' || Date.now() < batchBrokenUntil;
 async function flagBakongItemsForLater(items) {
   for (const it of items) {
     await updateIfAwaiting(it.ref, { needsCheck: true, limitedAt: new Date().toISOString() }).catch((e) => {
@@ -813,8 +821,15 @@ async function batchCheck() {
           await flagBakongItemsForLater(items);
           return;
         }
-        if (!r.ok && (r.status === 429 || r.status >= 500 || r.status === 401 || r.status === 403)) {
-          pauseBakongForTemporaryFailure(r.status === 401 || r.status === 403 ? 'batch_invalid_token' : `batch_http_${r.status}`);
+        if (!r.ok && [400, 401, 403, 404, 405].includes(r.status)) {
+          // The LIST endpoint is not available for this token or address. That is not a Bakong outage.
+          batchBrokenUntil = Date.now() + BAKONG_BATCH_RETRY_MS;
+          found = null;
+          console.warn('[batch] Bakong list endpoint not available (HTTP ' + r.status + '); using single checks for ' + Math.round(BAKONG_BATCH_RETRY_MS / 3600e3) + 'h');
+          break;
+        }
+        if (!r.ok && (r.status === 429 || r.status >= 500)) {
+          pauseBakongForTemporaryFailure(`batch_http_${r.status}`);
           await flagBakongItemsForLater(items);
           if (shouldLogBakong('batch-http')) console.warn('[batch] API temporarily unavailable; pending payments held', { status: r.status, retryAt: bakongBlockedUntil });
           return;
