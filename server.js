@@ -780,6 +780,18 @@ async function takeCodeSlot(kind, email, data) {
     t.set(ref, { sends, ...(data ? { codeHash: data.hash, expiresAt: now + CODE_TTL_MS, tries: 0, uid: data.uid || null } : {}) }, { merge: true });
   });
 }
+async function releaseCodeSlot(kind, email) {
+  const ref = db.collection('resetCodes').doc(codeKey(kind, email));
+  await db.runTransaction(async (t) => {
+    const s = await t.get(ref); if (!s.exists) return;
+    const sends = (s.data().sends || []).slice(0, -1);
+    t.update(ref, { sends, codeHash: FV.delete(), expiresAt: 0, tries: 0 });
+  }).catch(() => {});
+}
+async function sendMailOrRelease(kind, email, m) {
+  try { await sendMail(email, m.subject, m.text, m.html); }
+  catch (e) { await releaseCodeSlot(kind, email); if (!e.status) console.error('[email] send failed:', String(e?.message || e).slice(0, 200)); throw e.status ? e : bad('We could not send the email right now. Please try again in a moment.', 503); }
+}
 async function checkCode(kind, email, code) {
   const ref = db.collection('resetCodes').doc(codeKey(kind, email));
   const r = await db.runTransaction(async (t) => {
@@ -810,7 +822,7 @@ app.post('/api/reset/send', wrap(async (req, res) => {
   const code = String(crypto.randomInt(0, 1e6)).padStart(6, '0');
   const live = !!user && !user.disabled;
   await takeCodeSlot('reset', email, live ? { hash: codeHash('reset', email, code), uid: user.uid } : null);
-  if (live) { const m = codeMail(code, 'reset'); await sendMail(email, m.subject, m.text, m.html); }
+  if (live) await sendMailOrRelease('reset', email, codeMail(code, 'reset'));
   else await sleep(250 + crypto.randomInt(0, 250));                    // same speed whether or not the account exists
   res.json({ ok: true, wait: 60, expiresIn: 600 });
 }));
@@ -839,7 +851,7 @@ app.post('/api/account/email/send', auth, member, wrap(async (req, res) => {
   const taken = await admin.auth().getUserByEmail(email).then(() => true).catch(() => false);
   const code = String(crypto.randomInt(0, 1e6)).padStart(6, '0');
   await takeCodeSlot('add', email, taken ? null : { hash: codeHash('add', email, code), uid: req.user.uid });
-  if (!taken) { const m = codeMail(code, 'add'); await sendMail(email, m.subject, m.text, m.html); }
+  if (!taken) await sendMailOrRelease('add', email, codeMail(code, 'add'));
   res.json({ ok: true, wait: 60, expiresIn: 600 });
 }));
 app.post('/api/account/email/confirm', auth, member, wrap(async (req, res) => {
