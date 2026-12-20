@@ -108,12 +108,7 @@ async function pricesCfg() {
 // Lowest price a customer can legitimately pay (best tier rate - active sale - promo OR max points discount).
 async function minCents(robux, promo) {
   const c = await pricesCfg();
-  // Firestore forbids nested arrays, so the admin panel stores tiers as { a, p } objects; old [a, p] arrays still work.
-  const norm = (arr) => (Array.isArray(arr) ? arr : [])
-    .map(r => Array.isArray(r) ? [Number(r[0]), Number(r[1])] : [Number(r && r.a), Number(r && r.p)])
-    .filter(([a, p]) => a > 0 && p > 0);
-  let tiers = norm(c.tiers);
-  if (!tiers.length) tiers = DEFAULT_TIERS;
+  const tiers = (Array.isArray(c.tiers) && c.tiers.length ? c.tiers : DEFAULT_TIERS).map(([a, p]) => [Number(a), Number(p)]);
   const sale = c.sale && c.sale.pct > 0 && new Date(c.sale.until) > new Date() ? Number(c.sale.pct) : 0;
   let rate = Math.min(...tiers.map(([a, p]) => p / a)) * (1 - sale / 100);
   if (!Number.isFinite(rate) || rate <= 0) rate = MIN_RATE;
@@ -173,7 +168,7 @@ let bakongBlockedUntil = 0, bakongFailureCount = 0, bakongPauseReason = '';
 // Shared worker state. The batch API can process up to 50 MD5s in one request.
 let batchBrokenUntil = 0, lastBatchAt = 0, batchBusy = false, lastSingleFallbackAt = 0;
 const bakongLimited = () => Date.now() < bakongBlockedUntil;
-const bakongVerificationDelayed = () => bakongLimited() || (E.BAKONG_BATCH !== '0' && Date.now() < batchBrokenUntil);
+const bakongVerificationDelayed = () => bakongLimited();   // the list API being refused is not a delay: single checks keep working
 function pauseBakong(reason, durationMs) {
   const until = Date.now() + Math.max(1000, durationMs);
   if (until > bakongBlockedUntil) bakongBlockedUntil = until;
@@ -199,6 +194,7 @@ function millisecondsUntilCambodiaMidnight() {
 }
 // Firestore makes this counter shared across restarts and multiple Render instances.
 // Batch checks count as one Bakong API request, regardless of how many MD5s are in the batch.
+let bakongUsed = { day: '', n: 0 };   // today's Bakong request count as last seen (for the pacing governor)
 async function reserveBakongCheck() {
   const ref = db.collection('runtimeLimits').doc('bakongDaily');
   const day = todayKey();
@@ -209,8 +205,10 @@ async function reserveBakongCheck() {
       const snap = await t.get(ref);
       const data = snap.exists ? snap.data() : {};
       const used = data.day === day ? Math.max(0, Number(data.used || 0)) : 0;
+      bakongUsed = { day, n: used };
       if (used >= BAKONG_CHECKS_PER_DAY) return;
       t.set(ref, { day, used: used + 1, updatedAt: new Date().toISOString() }, { merge: true });
+      bakongUsed = { day, n: used + 1 };
       allowed = true;
     });
   } catch (e) {
@@ -344,12 +342,9 @@ async function bakongPaid(md5, meta = {}) {
   bakongFailureCount = 0;
   bakongBlockedUntil = 0;
   bakongPauseReason = '';
-  // A payment is confirmed only when ALL key transaction fields are present and match.
-  // Missing currency or receiver data must never be treated as a successful payment.
-  const receiverMatches = !!(data?.toAccountId && E.BAKONG_ACCOUNT_ID)
-    && String(data.toAccountId).trim().toLowerCase() === String(E.BAKONG_ACCOUNT_ID).trim().toLowerCase();
-  const paid = r.ok && responseCode === 0 && !!data
-    && amountMatches === true && currencyMatches === true && receiverMatches === true;
+  const receiverMatches = data?.toAccountId && E.BAKONG_ACCOUNT_ID
+    ? String(data.toAccountId).trim().toLowerCase() === String(E.BAKONG_ACCOUNT_ID).trim().toLowerCase() : null;
+  const paid = r.ok && responseCode === 0 && !!data && amountMatches === true && currencyMatches !== false && receiverMatches !== false;
 
   const details = {
     kind, id, md5Prefix, httpStatus: r.status,
@@ -364,7 +359,7 @@ async function bakongPaid(md5, meta = {}) {
   else if (!notFoundYet && responseCode !== 0) {
     pauseBakongForTemporaryFailure('unexpected_api_response');
     if (shouldLogBakong(logKey)) console.warn('[bakong] unexpected API response', { ...details, retryAt: bakongBlockedUntil });
-  } else if (responseCode === 0 && (!data || amountMatches !== true || currencyMatches !== true || receiverMatches !== true)) {
+  } else if (responseCode === 0 && (!data || amountMatches === false || currencyMatches === false)) {
     if (shouldLogBakong(logKey)) console.warn('[bakong] transaction response did not match expected payment', details);
   } else if (shouldLogBakong(logKey)) console.log('[bakong] WAITING', details);
   bakongCache.set(md5, { at: Date.now(), paid });
@@ -563,14 +558,13 @@ async function checkOrder(ref, stale, verifyWithBakong = true) {
   return { state: 'waiting' };
 }
 
-// Customer polling is read-only while batch mode is enabled: it reads Firestore and
-// never spends a Bakong request every 15 seconds. The shared worker verifies payments.
-// When batch mode is explicitly disabled, retain the legacy single-check behavior.
+// The explicit customer 'I have paid, check now' action performs one rate-limited MD5 check.
+// Automatic page updates read Firestore; the background worker performs batch checks.
 app.get('/api/pay/status/:id', auth, wrap(async (req, res) => {
   pollLimit(req);
   const ref = db.collection('orders').doc(String(req.params.id)), s = await ref.get();
   if (!s.exists || s.data().uid !== req.user.uid || s.data().type !== 'robux') throw bad('Order not found', 404);
-  res.json(await checkOrder(ref, s.data(), E.BAKONG_BATCH === '0'));
+  res.json(await checkOrder(ref, s.data(), manualVerifyOk(ref.id)));
 }));
 
 // ---------- pay from balance ----------
@@ -677,7 +671,7 @@ app.get('/api/topup/status/:id', auth, member, wrap(async (req, res) => {
   pollLimit(req);
   const ref = db.collection('topups').doc(String(req.params.id)), s = await ref.get();
   if (!s.exists || s.data().uid !== req.user.uid) throw bad('Not found', 404);
-  res.json(await checkTopup(ref, s.data(), E.BAKONG_BATCH === '0'));
+  res.json(await checkTopup(ref, s.data(), manualVerifyOk(ref.id)));
 }));
 
 // ---------- background jobs ----------
@@ -696,8 +690,7 @@ async function sweepLimited() {
 }
 setInterval(() => sweepLimited().catch((e) => console.error('[sweep]', String(e?.message || e).slice(0, 180))), 5 * 60 * 1000).unref();
 
-// 2) After QR expiry, run one final Bakong reconciliation (not repeated client polling),
-// then mark the QR expired only if it is still unpaid and no verification is being held.
+// 2) Unpaid QRs become 'expired' ~10 minutes after creation (every minute). No Bakong call is used here.
 async function expireStale() {
   let n = 0;
   for (const col of ['orders', 'topups']) {
@@ -751,22 +744,40 @@ async function retryStock() {
 }
 setInterval(() => retryStock().catch((e) => console.error('[stock retry]', String(e?.message || e).slice(0, 180))), 2 * 60 * 1000).unref();
 
-// ---------- ONE shared checker for all waiting QRs (customer polling is Firestore-only) ----------
+// ---------- ONE shared checker for waiting QRs: hybrid schedule ----------
+//   0 pending orders       -> no Bakong request
+//   1 pending order        -> 1 request for that single MD5
+//   2-50 pending orders    -> 1 batch request (MD5 list)
+//   51-100 pending orders  -> 2 batch requests (50 MD5 each)
+//   paid / expired / cancelled orders are never checked again
+// New orders are checked promptly, older ones less often, and a daily-budget governor slows
+// everything down as the quota is used (the Firestore counter in reserveBakongCheck is the hard stop).
 const BAKONG_BATCH_URL = E.BAKONG_BATCH_URL || 'https://api-bakong.nbc.gov.kh/v1/check_transaction_by_md5_list';
 const BAKONG_BATCH_RETRY_MS = Math.max(10 * 60e3, (Number(E.BAKONG_BATCH_RETRY_HOURS) || 6) * 3600e3);
-// Reserve daily API slots for detailed confirmation of SUCCESS rows and final checks.
-// The batch endpoint returns status only; successful rows need a single-MD5 detail check.
-const BAKONG_BATCH_RESERVED_PER_DAY = Math.min(
-  Math.max(0, BAKONG_CHECKS_PER_DAY - 1),
-  Math.max(5, Number(E.BAKONG_BATCH_RESERVED_PER_DAY) || 20)
-);
-const BAKONG_BATCH_TARGET_PER_DAY = Math.max(1, BAKONG_CHECKS_PER_DAY - BAKONG_BATCH_RESERVED_PER_DAY);
-const BAKONG_SINGLE_FALLBACK_INTERVAL_MS = Math.max(30 * 60e3, Number(E.BAKONG_SINGLE_FALLBACK_MS) || 30 * 60e3);
-const lastSingle = new Map();
-function pickSingles(items, n) {   // fair rotation: least recently checked first
-  if (lastSingle.size > 500) lastSingle.clear();
-  return items.slice().sort((a, b) => (lastSingle.get(a.ref.id) || 0) - (lastSingle.get(b.ref.id) || 0) || b.x.payment.expiresAt - a.x.payment.expiresAt)
-    .slice(0, n).map((it) => { lastSingle.set(it.ref.id, Date.now()); return it; });
+const BAKONG_WORKER_TICK_MS = Math.max(5000, Number(E.BAKONG_WORKER_TICK_MS) || 10000);          // how often the worker looks for work
+const BAKONG_NEW_CHECK_MS = Math.max(10, Number(E.BAKONG_NEW_CHECK_SECONDS) || 30) * 1000;       // gap between checks of a NEW order
+const BAKONG_SINGLES_PER_TICK = Math.max(1, Math.min(5, Number(E.BAKONG_SINGLE_PER_TICK) || 1)); // single checks per tick when the list API is down
+function checkEveryMs(ageMs) {                      // how long to wait between two looks at the same order
+  if (ageMs < 2 * 60e3) return BAKONG_NEW_CHECK_MS;                                  // first 2 min: prompt
+  if (ageMs < 6 * 60e3) return Math.max(BAKONG_NEW_CHECK_MS * 3, 90e3);               // 2-6 min: slower
+  if (ageMs < WINDOW_MS + FINAL_CHECK_MS) return Math.max(BAKONG_NEW_CHECK_MS * 6, 180e3); // until the payment window ends
+  return 10 * 60e3;                                                                   // held after expiry (rare)
+}
+function paceFactor() {                              // backoff as the daily quota is used up
+  const used = bakongUsed.day === todayKey() ? bakongUsed.n : 0, r = used / BAKONG_CHECKS_PER_DAY;
+  return r < 0.5 ? 1 : r < 0.75 ? 2 : r < 0.9 ? 4 : 8;
+}
+function chooseBakongMode(pending, due, batchBroken) {
+  if (!pending || !due) return 'none';              // nothing pending / nothing due: do not call Bakong
+  if (pending === 1) return 'single';               // exactly one pending order: check that one MD5
+  return batchBroken ? 'singles' : 'batch';         // 2+ pending: one shared request per 50 MD5s
+}
+const lastChecked = new Map();                       // order id -> time of its last Bakong look
+const markChecked = (arr) => { if (lastChecked.size > 1000) lastChecked.clear(); const n = Date.now(); for (const i of arr) lastChecked.set(i.ref.id, n); };
+// "I have paid, check now" button: allowed, but not more than once per 20 s per order.
+function manualVerifyOk(id) { if (Date.now() - (lastChecked.get(id) || 0) < 20000) return false; lastChecked.set(id, Date.now()); return true; }
+function pickSingles(items, n) {                     // newest orders first
+  return items.slice().sort((a, b) => b.x.payment.expiresAt - a.x.payment.expiresAt).slice(0, n);
 }
 const batchDown = () => E.BAKONG_BATCH === '0' || Date.now() < batchBrokenUntil;
 async function flagBakongItemsForLater(items) {
@@ -789,15 +800,15 @@ async function batchCheck() {
         const x = d.data();
         const withinHold = x.payment?.expiresAt && now < x.payment.expiresAt + LIMIT_HOLD_MS;
         const stillActive = x.payment?.expiresAt && now < x.payment.expiresAt + 60000;
-        // verifyQueued keeps new 10-minute QRs in the queue until the next quota-safe batch pass.
+        // verifyQueued keeps new 10-minute QRs in the queue until they have been reconciled once.
         if (x.payment?.md5 && withinHold && (!token || stillActive || x.needsCheck || x.verifyQueued)) items.push({ col, ref: d.ref, x });
       }
     }
-    if (!items.length) return;
-    const latest = await db.getAll(...items.map((i) => i.ref));
+    if (!items.length) return;                                              // 0 pending orders: no Bakong request
+    const latest = await db.getAll(...items.map((i) => i.ref));             // re-read right before asking Bakong
     for (let k = items.length - 1; k >= 0; k--) {
       const d = latest[k].data();
-      if (!d || d.status !== 'awaiting_payment') items.splice(k, 1);
+      if (!d || d.status !== 'awaiting_payment') items.splice(k, 1);         // paid / expired / cancelled: stop checking it
       else items[k].x = d;
     }
     if (!items.length) return;
@@ -808,17 +819,20 @@ async function batchCheck() {
       return;
     }
 
-    const byMd5 = new Map(items.map((i) => [String(i.x.payment.md5).toLowerCase(), i]));
-    let found = null; // null means batch API unavailable; [] means a valid batch reply with no returned matches.
-    if (Date.now() >= batchBrokenUntil) {
-      const chunks = Math.ceil(items.length / 50);
-      // A single batch request checks up to 50 MD5 values. Pace calls below the documented
-      // 100/day provider ceiling and leave 10 daily slots for manual/final checks.
-      const quotaGap = Math.ceil(24 * 3600e3 * chunks / BAKONG_BATCH_TARGET_PER_DAY);
-      const minBatchGap = Math.max(20 * 60e3, quotaGap);
-      if (Date.now() - lastBatchAt < minBatchGap) return;
-      lastBatchAt = Date.now();
-      found = [];
+    // Which orders are due for a look right now (new ones often, old ones rarely, slower as the quota is used)?
+    const t0 = Date.now(), pace = paceFactor();
+    const due = items.filter((it) => t0 - (lastChecked.get(it.ref.id) || 0) >= checkEveryMs(t0 - (it.x.payment.expiresAt - WINDOW_MS)) * pace);
+    const mode = chooseBakongMode(items.length, due.length, Date.now() < batchBrokenUntil);
+    if (mode === 'none') return;
+
+    let settle = [];
+    if (mode === 'single') {
+      settle = due; markChecked(due);        // checkOrder/checkTopup below make the single-MD5 request
+    } else if (mode === 'singles') {         // list API unavailable: a few single checks per tick, newest orders first
+      settle = pickSingles(due, BAKONG_SINGLES_PER_TICK); markChecked(settle);
+    } else {                                  // 'batch': ALL pending orders share the request(s), 50 MD5s each
+      const byMd5 = new Map(items.map((i) => [String(i.x.payment.md5).toLowerCase(), i]));
+      let found = [];
       for (let k = 0; k < items.length; k += 50) {
         const chunk = items.slice(k, k + 50);
         let hasDailySlot;
@@ -850,24 +864,20 @@ async function batchCheck() {
         const raw = await r.text();
         let j = null;
         try { j = JSON.parse(raw); } catch {}
-        const responseMessage = String(j?.responseMessage || j?.message || raw || '').slice(0, 180);
+        const fromGateway = !j && /^\s*</.test(raw);   // an HTML page (not JSON) means a gateway/firewall answered, not the Bakong API itself
+        const responseMessage = (fromGateway ? 'GATEWAY HTML PAGE: ' : '') + String(j?.responseMessage || j?.message || raw || '').replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 180);
         if ((j && (Number(j.errorCode) === 17 || /request limit|daily limit/i.test(responseMessage))) || r.status === 429) {
           pauseBakongForDailyLimit();
           await flagBakongItemsForLater(items);
           return;
         }
         if (!r.ok && [400, 401, 403, 404, 405].includes(r.status)) {
-          // Keep the diagnostic response. A 403 may be token/endpoint permission, not proof
-          // that NBC does not support the documented MD5-list endpoint.
+          // The LIST endpoint is not available for this token/address. Not an outage: single checks keep working.
           batchBrokenUntil = Date.now() + BAKONG_BATCH_RETRY_MS;
           if (found.length === 0) found = null;
-          await flagBakongItemsForLater(items);
-          console.warn('[batch] MD5-list request rejected; using slow single-check fallback', {
-            httpStatus: r.status,
-            errorCode: j?.errorCode == null ? null : Number(j.errorCode),
-            responseCode: j?.responseCode == null ? null : Number(j.responseCode),
-            responseMessage,
-            retryAt: batchBrokenUntil,
+          console.warn('[batch] MD5-list request rejected; switching to single checks', {
+            httpStatus: r.status, errorCode: j?.errorCode == null ? null : Number(j.errorCode),
+            responseCode: j?.responseCode == null ? null : Number(j.responseCode), responseMessage, retryAt: batchBrokenUntil,
           });
           break;
         }
@@ -881,11 +891,8 @@ async function batchCheck() {
         if (!r.ok || arr === null) {
           batchBrokenUntil = Date.now() + 10 * 60e3;
           if (found.length === 0) found = null;
-          await flagBakongItemsForLater(items);
-          console.warn('[batch] unexpected MD5-list response; falling back to slow single checks', {
-            httpStatus: r.status, responseCode: j?.responseCode ?? null,
-            errorCode: j?.errorCode ?? null, responseMessage,
-            retryAt: batchBrokenUntil,
+          console.warn('[batch] unexpected MD5-list response; switching to single checks for now', {
+            httpStatus: r.status, responseCode: j?.responseCode ?? null, errorCode: j?.errorCode ?? null, responseMessage, retryAt: batchBrokenUntil,
           });
           break;
         }
@@ -893,70 +900,54 @@ async function batchCheck() {
         bakongFailureCount = 0;
         bakongBlockedUntil = 0;
         bakongPauseReason = '';
+        markChecked(chunk);
         for (const result of arr) {
           const md5 = String(result.md5 || '').toLowerCase();
           const it = byMd5.get(md5);
           if (!it) continue;
           const status = String(result.status || '').toUpperCase();
-          if (!['SUCCESS', 'NOT_FOUND', 'STATIC_QR'].includes(status)) continue;
+          if (!['SUCCESS', 'NOT_FOUND', 'STATIC_QR', 'FAILED'].includes(status)) continue;
 
-          // NBC's MD5-list response documents only { md5, status } per row; it does NOT
-          // provide transaction amount/currency/receiver details. Therefore SUCCESS is
-          // only a candidate: follow it with the single-MD5 endpoint, which returns the
-          // transaction details needed to safely validate the amount and receiving account.
-          if (status === 'SUCCESS') {
-            bakongCache.delete(it.x.payment.md5); // force the detailed single-MD5 confirmation
-          } else {
-            // NOT_FOUND / STATIC_QR is not proof of payment. Cache the negative result
-            // briefly so settling this row does not immediately make another API call.
-            bakongCache.set(it.x.payment.md5, { at: Date.now(), paid: false });
+          // NBC nests transaction fields under result.data (not at the result root).
+          const tx = result.data && typeof result.data === 'object' ? result.data : null;
+          const cents = tx?.amount == null ? null : Math.round(Number(tx.amount) * 100);
+          const currency = String(tx?.currency || '').toUpperCase();
+          const receiverMatches = tx?.toAccountId && E.BAKONG_ACCOUNT_ID
+            ? String(tx.toAccountId).trim().toLowerCase() === String(E.BAKONG_ACCOUNT_ID).trim().toLowerCase()
+            : false;
+          const paid = status === 'SUCCESS' && !!tx
+            && cents === Number(it.x.cents)
+            && currency === 'USD'
+            && receiverMatches === true;
+          bakongCache.set(it.x.payment.md5, { at: Date.now(), paid });
+          if (status === 'SUCCESS' && !paid && shouldLogBakong('batch-mismatch:' + md5.slice(0, 8))) {
+            console.warn('[batch] SUCCESS result did not match expected amount/currency/receiver; held for review', {
+              id: it.ref.id, md5Prefix: md5.slice(0, 8), amount: tx?.amount ?? null,
+              currency: currency || null, receiverMatches,
+            });
           }
-          found.push({ ...it, batchStatus: status });
+          // checkOrder/checkTopup consume the cached result (no extra Bakong request).
+          found.push(it);
         }
       }
+      if (found === null) { settle = pickSingles(due, BAKONG_SINGLES_PER_TICK); markChecked(settle); }   // list API refused: fall back right away
+      else settle = found;
     }
 
-    let settle = found || [];
-    if (found === null) {
-      // When MD5-list access is rejected, check one order per 30 minutes in fair rotation.
-      // This keeps the fallback from consuming the entire 80-call safety budget in minutes.
-      if (Date.now() - lastSingleFallbackAt >= BAKONG_SINGLE_FALLBACK_INTERVAL_MS) {
-        lastSingleFallbackAt = Date.now();
-        settle = pickSingles(items, 1);
-      }
-    }
     for (const it of settle) {
       try {
-        // For SUCCESS this performs one detailed single-MD5 verification. For NOT_FOUND
-        // the brief negative cache avoids an unnecessary second request.
-        const result = await (it.col === 'topups'
-          ? checkTopup(it.ref, it.x)
-          : checkOrder(it.ref, it.x));
-
-        if (result?.state === 'limited') {
-          // Keep the item queued when the detailed check hit a limit or temporary outage.
-          await updateIfAwaiting(it.ref, {
-            verifyQueued: true,
-            needsCheck: true,
-            limitedAt: new Date().toISOString(),
-          });
-        } else {
-          // Clear queue flags only after the result was safely consumed. Paid, expired,
-          // cancelled and other non-awaiting records are not modified by this helper.
-          await updateIfAwaiting(it.ref, {
-            verifyQueued: false,
-            needsCheck: false,
-            verificationRecoveredAt: new Date().toISOString(),
-          });
+        await (it.col === 'topups' ? checkTopup(it.ref, it.x) : checkOrder(it.ref, it.x));
+        // Reconciled: clear the queue flags if the record is still unpaid (paid/expired/cancelled stay untouched).
+        if (it.x.verifyQueued || it.x.needsCheck) {
+          await updateIfAwaiting(it.ref, { verifyQueued: false, needsCheck: false, verificationRecoveredAt: new Date().toISOString() });
         }
       } catch (e) {
-        // Leave queue flags unchanged so the worker can retry after backoff.
         console.error('[batch]', it.ref.id, String(e?.message || e).slice(0, 120));
       }
     }
   } finally { batchBusy = false; }
 }
-setInterval(() => batchCheck().catch((e) => console.error('[batch]', String(e?.message || e).slice(0, 160))), BAKONG_BATCH_INTERVAL_MS).unref();
+setInterval(() => batchCheck().catch((e) => console.error('[batch]', String(e?.message || e).slice(0, 160))), BAKONG_WORKER_TICK_MS).unref();
 
 // ---------- public order status (share link) ----------
 function trackState(o) {
@@ -1369,6 +1360,6 @@ app.listen(E.PORT || 3000, () => {
   console.log('[startup] Bakong configured:', bakongStatusAtStart.ready,
     '| missing:', bakongStatusAtStart.missing.join(',') || 'none',
     '| App Check enforced:', E.ENFORCE_APP_CHECK === '1');
-  console.log('[startup] Bakong batch worker tick:', Math.round(BAKONG_BATCH_INTERVAL_MS / 1000) + 's', '| batch target/day:', BAKONG_BATCH_TARGET_PER_DAY, '| reserved for detail/final checks:', BAKONG_BATCH_RESERVED_PER_DAY, '| single fallback gap:', Math.round(BAKONG_SINGLE_FALLBACK_INTERVAL_MS / 60000) + 'm');
+  console.log('[startup] Bakong worker tick:', Math.round(BAKONG_WORKER_TICK_MS / 1000) + 's', '| new-order check every:', Math.round(BAKONG_NEW_CHECK_MS / 1000) + 's', '| daily budget:', BAKONG_CHECKS_PER_DAY, '| 0 pending=no call, 1=single, 2-50=1 batch, 51-100=2 batches');
   console.log('[startup] Auto Robux server up');
 });
