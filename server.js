@@ -339,9 +339,12 @@ async function bakongPaid(md5, meta = {}) {
   bakongFailureCount = 0;
   bakongBlockedUntil = 0;
   bakongPauseReason = '';
-  const receiverMatches = data?.toAccountId && E.BAKONG_ACCOUNT_ID
-    ? String(data.toAccountId).trim().toLowerCase() === String(E.BAKONG_ACCOUNT_ID).trim().toLowerCase() : null;
-  const paid = r.ok && responseCode === 0 && !!data && amountMatches === true && currencyMatches !== false && receiverMatches !== false;
+  // A payment is confirmed only when ALL key transaction fields are present and match.
+  // Missing currency or receiver data must never be treated as a successful payment.
+  const receiverMatches = !!(data?.toAccountId && E.BAKONG_ACCOUNT_ID)
+    && String(data.toAccountId).trim().toLowerCase() === String(E.BAKONG_ACCOUNT_ID).trim().toLowerCase();
+  const paid = r.ok && responseCode === 0 && !!data
+    && amountMatches === true && currencyMatches === true && receiverMatches === true;
 
   const details = {
     kind, id, md5Prefix, httpStatus: r.status,
@@ -356,7 +359,7 @@ async function bakongPaid(md5, meta = {}) {
   else if (!notFoundYet && responseCode !== 0) {
     pauseBakongForTemporaryFailure('unexpected_api_response');
     if (shouldLogBakong(logKey)) console.warn('[bakong] unexpected API response', { ...details, retryAt: bakongBlockedUntil });
-  } else if (responseCode === 0 && (!data || amountMatches === false || currencyMatches === false)) {
+  } else if (responseCode === 0 && (!data || amountMatches !== true || currencyMatches !== true || receiverMatches !== true)) {
     if (shouldLogBakong(logKey)) console.warn('[bakong] transaction response did not match expected payment', details);
   } else if (shouldLogBakong(logKey)) console.log('[bakong] WAITING', details);
   bakongCache.set(md5, { at: Date.now(), paid });
@@ -555,13 +558,14 @@ async function checkOrder(ref, stale, verifyWithBakong = true) {
   return { state: 'waiting' };
 }
 
-// The explicit customer 'I have paid, check now' action performs one rate-limited MD5 check.
-// Automatic page updates read Firestore; the background worker performs batch checks.
+// Customer polling is read-only while batch mode is enabled: it reads Firestore and
+// never spends a Bakong request every 15 seconds. The shared worker verifies payments.
+// When batch mode is explicitly disabled, retain the legacy single-check behavior.
 app.get('/api/pay/status/:id', auth, wrap(async (req, res) => {
   pollLimit(req);
   const ref = db.collection('orders').doc(String(req.params.id)), s = await ref.get();
   if (!s.exists || s.data().uid !== req.user.uid || s.data().type !== 'robux') throw bad('Order not found', 404);
-  res.json(await checkOrder(ref, s.data(), true));
+  res.json(await checkOrder(ref, s.data(), E.BAKONG_BATCH === '0'));
 }));
 
 // ---------- pay from balance ----------
@@ -687,7 +691,8 @@ async function sweepLimited() {
 }
 setInterval(() => sweepLimited().catch((e) => console.error('[sweep]', String(e?.message || e).slice(0, 180))), 5 * 60 * 1000).unref();
 
-// 2) Unpaid QRs become 'expired' ~10 minutes after creation (every minute). No Bakong call is used here.
+// 2) After QR expiry, run one final Bakong reconciliation (not repeated client polling),
+// then mark the QR expired only if it is still unpaid and no verification is being held.
 async function expireStale() {
   let n = 0;
   for (const col of ['orders', 'topups']) {
@@ -741,11 +746,16 @@ async function retryStock() {
 }
 setInterval(() => retryStock().catch((e) => console.error('[stock retry]', String(e?.message || e).slice(0, 180))), 2 * 60 * 1000).unref();
 
-// ---------- ONE shared checker for all waiting QRs (customers no longer poll Bakong) ----------
+// ---------- ONE shared checker for all waiting QRs (customer polling is Firestore-only) ----------
 const BAKONG_BATCH_URL = E.BAKONG_BATCH_URL || 'https://api-bakong.nbc.gov.kh/v1/check_transaction_by_md5_list';
 const BAKONG_BATCH_RETRY_MS = Math.max(10 * 60e3, (Number(E.BAKONG_BATCH_RETRY_HOURS) || 6) * 3600e3);
-// Keep roughly 10 daily slots free for manual checks / final reconciliation.
-const BAKONG_BATCH_TARGET_PER_DAY = Math.max(1, BAKONG_CHECKS_PER_DAY - 10);
+// Reserve daily API slots for detailed confirmation of SUCCESS rows and final checks.
+// The batch endpoint returns status only; successful rows need a single-MD5 detail check.
+const BAKONG_BATCH_RESERVED_PER_DAY = Math.min(
+  Math.max(0, BAKONG_CHECKS_PER_DAY - 1),
+  Math.max(5, Number(E.BAKONG_BATCH_RESERVED_PER_DAY) || 20)
+);
+const BAKONG_BATCH_TARGET_PER_DAY = Math.max(1, BAKONG_CHECKS_PER_DAY - BAKONG_BATCH_RESERVED_PER_DAY);
 const BAKONG_SINGLE_FALLBACK_INTERVAL_MS = Math.max(30 * 60e3, Number(E.BAKONG_SINGLE_FALLBACK_MS) || 30 * 60e3);
 const lastSingle = new Map();
 function pickSingles(items, n) {   // fair rotation: least recently checked first
@@ -883,29 +893,20 @@ async function batchCheck() {
           const it = byMd5.get(md5);
           if (!it) continue;
           const status = String(result.status || '').toUpperCase();
-          if (!['SUCCESS', 'NOT_FOUND', 'STATIC_QR', 'FAILED'].includes(status)) continue;
+          if (!['SUCCESS', 'NOT_FOUND', 'STATIC_QR'].includes(status)) continue;
 
-          // NBC nests transaction fields under result.data (not at the result root).
-          const tx = result.data && typeof result.data === 'object' ? result.data : null;
-          const cents = tx?.amount == null ? null : Math.round(Number(tx.amount) * 100);
-          const currency = String(tx?.currency || '').toUpperCase();
-          const receiverMatches = tx?.toAccountId && E.BAKONG_ACCOUNT_ID
-            ? String(tx.toAccountId).trim().toLowerCase() === String(E.BAKONG_ACCOUNT_ID).trim().toLowerCase()
-            : false;
-          const paid = status === 'SUCCESS' && !!tx
-            && cents === Number(it.x.cents)
-            && currency === 'USD'
-            && receiverMatches === true;
-          bakongCache.set(it.x.payment.md5, { at: Date.now(), paid });
-          if (status === 'SUCCESS' && !paid && shouldLogBakong('batch-mismatch:' + md5.slice(0, 8))) {
-            console.warn('[batch] SUCCESS result did not match expected amount/currency/receiver; held for review', {
-              id: it.ref.id, md5Prefix: md5.slice(0, 8), amount: tx?.amount ?? null,
-              currency: currency || null, receiverMatches,
-            });
+          // NBC's MD5-list response documents only { md5, status } per row; it does NOT
+          // provide transaction amount/currency/receiver details. Therefore SUCCESS is
+          // only a candidate: follow it with the single-MD5 endpoint, which returns the
+          // transaction details needed to safely validate the amount and receiving account.
+          if (status === 'SUCCESS') {
+            bakongCache.delete(it.x.payment.md5); // force the detailed single-MD5 confirmation
+          } else {
+            // NOT_FOUND / STATIC_QR is not proof of payment. Cache the negative result
+            // briefly so settling this row does not immediately make another API call.
+            bakongCache.set(it.x.payment.md5, { at: Date.now(), paid: false });
           }
-          // Process NOT_FOUND too: checkOrder/checkTopup will expire an unpaid QR only
-          // after its final grace window, without making another Bakong request (cached result).
-          found.push(it);
+          found.push({ ...it, batchStatus: status });
         }
       }
     }
@@ -921,17 +922,30 @@ async function batchCheck() {
     }
     for (const it of settle) {
       try {
-        // Keep verifyQueued set while the result is consumed, so an expired QR can
-        // still use the cached Bakong result before its document is marked expired.
-        await (it.col === 'topups' ? checkTopup(it.ref, it.x) : checkOrder(it.ref, it.x));
-        // A valid MD5-list result has now been reconciled. Clear queue flags only
-        // if this document is still unpaid; paid/expired/cancelled records stay untouched.
-        await updateIfAwaiting(it.ref, {
-          verifyQueued: false,
-          needsCheck: false,
-          verificationRecoveredAt: new Date().toISOString(),
-        });
+        // For SUCCESS this performs one detailed single-MD5 verification. For NOT_FOUND
+        // the brief negative cache avoids an unnecessary second request.
+        const result = await (it.col === 'topups'
+          ? checkTopup(it.ref, it.x)
+          : checkOrder(it.ref, it.x));
+
+        if (result?.state === 'limited') {
+          // Keep the item queued when the detailed check hit a limit or temporary outage.
+          await updateIfAwaiting(it.ref, {
+            verifyQueued: true,
+            needsCheck: true,
+            limitedAt: new Date().toISOString(),
+          });
+        } else {
+          // Clear queue flags only after the result was safely consumed. Paid, expired,
+          // cancelled and other non-awaiting records are not modified by this helper.
+          await updateIfAwaiting(it.ref, {
+            verifyQueued: false,
+            needsCheck: false,
+            verificationRecoveredAt: new Date().toISOString(),
+          });
+        }
       } catch (e) {
+        // Leave queue flags unchanged so the worker can retry after backoff.
         console.error('[batch]', it.ref.id, String(e?.message || e).slice(0, 120));
       }
     }
@@ -1350,6 +1364,6 @@ app.listen(E.PORT || 3000, () => {
   console.log('[startup] Bakong configured:', bakongStatusAtStart.ready,
     '| missing:', bakongStatusAtStart.missing.join(',') || 'none',
     '| App Check enforced:', E.ENFORCE_APP_CHECK === '1');
-  console.log('[startup] Bakong batch worker tick:', Math.round(BAKONG_BATCH_INTERVAL_MS / 1000) + 's', '| target requests/day:', BAKONG_BATCH_TARGET_PER_DAY, '| single fallback gap:', Math.round(BAKONG_SINGLE_FALLBACK_INTERVAL_MS / 60000) + 'm');
+  console.log('[startup] Bakong batch worker tick:', Math.round(BAKONG_BATCH_INTERVAL_MS / 1000) + 's', '| batch target/day:', BAKONG_BATCH_TARGET_PER_DAY, '| reserved for detail/final checks:', BAKONG_BATCH_RESERVED_PER_DAY, '| single fallback gap:', Math.round(BAKONG_SINGLE_FALLBACK_INTERVAL_MS / 60000) + 'm');
   console.log('[startup] Auto Robux server up');
 });
