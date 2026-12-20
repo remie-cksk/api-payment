@@ -108,7 +108,12 @@ async function pricesCfg() {
 // Lowest price a customer can legitimately pay (best tier rate - active sale - promo OR max points discount).
 async function minCents(robux, promo) {
   const c = await pricesCfg();
-  const tiers = (Array.isArray(c.tiers) && c.tiers.length ? c.tiers : DEFAULT_TIERS).map(([a, p]) => [Number(a), Number(p)]);
+  // Firestore forbids nested arrays, so the admin panel stores tiers as { a, p } objects; old [a, p] arrays still work.
+  const norm = (arr) => (Array.isArray(arr) ? arr : [])
+    .map(r => Array.isArray(r) ? [Number(r[0]), Number(r[1])] : [Number(r && r.a), Number(r && r.p)])
+    .filter(([a, p]) => a > 0 && p > 0);
+  let tiers = norm(c.tiers);
+  if (!tiers.length) tiers = DEFAULT_TIERS;
   const sale = c.sale && c.sale.pct > 0 && new Date(c.sale.until) > new Date() ? Number(c.sale.pct) : 0;
   let rate = Math.min(...tiers.map(([a, p]) => p / a)) * (1 - sale / 100);
   if (!Number.isFinite(rate) || rate <= 0) rate = MIN_RATE;
