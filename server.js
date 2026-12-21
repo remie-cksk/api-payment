@@ -351,7 +351,9 @@ function createPaywayPurchaseForm({ transactionId, cents, user, collectionName }
     type: 'purchase',
     payment_option: 'abapay_khqr',
     items: Buffer.from(JSON.stringify([{ name: 'Tinhmk Store order', quantity: 1, price: Number(amount) }])).toString('base64'),
-    shipping: '',
+    // ABA Purchase API requires shipping to be numeric; Tinhmk has no shipping fee.
+    // The same '0.00' value is included in paywayPurchaseHash().
+    shipping: '0.00',
     currency: 'USD',
     return_url: callback,
     cancel_url: cancelUrl,
@@ -360,7 +362,7 @@ function createPaywayPurchaseForm({ transactionId, cents, user, collectionName }
     return_deeplink: '',
     custom_fields: '',
     return_params: JSON.stringify({ order_id: tranId, collection: collectionName }),
-    view_type: 'hosted_view',
+    view_type: 'popup',
     payment_gate: '0',
     payout: '',
     additional_params: '',
@@ -783,13 +785,14 @@ app.post('/api/pay/create', auth, wrap(async (req, res) => {
   const ref = db.collection('orders').doc();
   if (PAYMENT_PROVIDER === 'payway') {
     const checkout = createPaywayPurchaseForm({ transactionId: ref.id, cents: p.cents, user: req.user, collectionName: 'orders' });
+    const expiresAt = Date.now() + PAYWAY_LIFETIME_MINUTES * 60 * 1000;
     await ref.set(orderDoc(req.user, p, 'awaiting_payment', {
       sig, viewToken: crypto.randomBytes(12).toString('hex'), ipHash: ipHash(req),
       payment: { ref: '', bank: '', note: '', hasImage: false, provider: 'payway', tranId: ref.id,
-        amount: checkout.amount, currency: checkout.currency, expiresAt: Date.now() + PAYWAY_LIFETIME_MINUTES * 60 * 1000,
+        amount: checkout.amount, currency: checkout.currency, expiresAt,
         createdAt: new Date().toISOString(), hostedCheckout: true },
     }));
-    return res.json({ orderId: ref.id, provider: 'payway', checkout: { action: checkout.action, fields: checkout.fields } });
+    return res.json({ orderId: ref.id, provider: 'payway', expiresAt, checkout: { action: checkout.action, fields: checkout.fields } });
   }
   assertBakongReady();
   blockIfLimited();
