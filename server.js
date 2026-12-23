@@ -1423,7 +1423,10 @@ app.post('/api/baray/webhook', wrap(async (req, res) => {
   for (const [col, check] of [['orders', checkOrder], ['topups', checkTopup]]) {
     const ref = db.collection(col).doc(id), snap = await ref.get();
     if (!snap.exists || snap.data().payment?.provider !== 'baray') continue;
-    const result = await check(ref, snap.data(), true);
+    let data = snap.data();
+    const bank = String(req.body?.bank || '');
+    if (/^[A-Z]{2,12}$/.test(bank) && !data.payment.paidBank) { await ref.update({ 'payment.paidBank': bank }); data = (await ref.get()).data(); }
+    const result = await check(ref, data, true);
     // Not confirmed yet: a 5xx makes Baray retry the delivery.
     if (['limited', 'waiting'].includes(result.state)) return res.status(503).send('Retry');
     return res.status(200).send('OK');
@@ -1867,7 +1870,8 @@ app.get('/api/order/track/:id', wrap(async (req, res) => {
   if (limited('track:' + req.ip, 60, 60000)) throw bad('Too many requests', 429);
   const k = String(req.query.k || ''), s = await db.collection('orders').doc(String(req.params.id)).get(), o = s.data();
   if (!s.exists || !o.viewToken || k.length !== o.viewToken.length || !crypto.timingSafeEqual(Buffer.from(k), Buffer.from(o.viewToken))) throw bad('Order not found', 404);
-  res.json({ id: s.id, state: trackState(o), robux: robuxOf(o), usd: Number(o.total) || 0, roblox: maskName(o.fields?.roblox), date: o.date,
+  res.json({ id: s.id, state: trackState(o), robux: robuxOf(o), usd: Number(o.total) || 0, roblox: String(o.fields?.roblox || ''), date: o.date,
+    paidAt: o.payment?.paidAt || '', bank: o.payment?.paidBank || '', payRef: o.payment?.intentId || o.payment?.tranId || '',
     expiresAt: o.payment?.expiresAt || 0, refundUsd: o.credited ? Number(o.cents) / 100 : 0, guest: !!o.guest,
     checkoutUrl: trackState(o) === 'waiting' ? o.payment?.checkoutUrl || '' : '' });
 }));
