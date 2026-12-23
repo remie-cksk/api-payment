@@ -182,7 +182,7 @@ function makeKhqr(cents, bill) {
 // ---------- ABA PayWay (sandbox by default) ----------
 // New orders use this provider by default. Existing Bakong records remain readable
 // because checkOrder/checkTopup select the verifier from payment.provider.
-const PAYMENT_PROVIDER = String(E.PAYMENT_PROVIDER || 'payway').trim().toLowerCase();
+const PAYMENT_PROVIDER = String(E.PAYMENT_PROVIDER || 'baray').trim().toLowerCase();
 const PAYWAY_ENV = String(E.PAYWAY_ENV || 'sandbox').trim().toLowerCase();
 const PAYWAY_BASE_URL = PAYWAY_ENV === 'production'
   ? 'https://checkout.payway.com.kh'
@@ -191,6 +191,7 @@ const PAYWAY_QR_URL = PAYWAY_BASE_URL + '/api/payment-gateway/v1/payments/genera
 const PAYWAY_PURCHASE_URL = PAYWAY_BASE_URL + '/api/payment-gateway/v1/payments/purchase';
 const PAYWAY_CANCEL_URL = String(E.PAYWAY_CANCEL_URL || 'https://buymk.store/').trim();
 const PAYWAY_CHECK_URL = PAYWAY_BASE_URL + '/api/payment-gateway/v1/payments/check-transaction-2';
+const PAYWAY_CLOSE_URL = PAYWAY_BASE_URL + '/api/payment-gateway/v1/payments/close-transaction';
 const PAYWAY_LIFETIME_MINUTES = Math.max(3, Math.min(120, Number(E.PAYWAY_LIFETIME_MINUTES || E.PAY_WINDOW_MINUTES || 10)));
 const PAYWAY_QR_IMAGE_TEMPLATE = String(E.PAYWAY_QR_IMAGE_TEMPLATE || 'template1').slice(0, 20);
 // Default callback for the user's Render backend; can still be overridden by environment.
@@ -331,7 +332,7 @@ function paywayPurchaseHash(fields) {
   ];
   return paywayHmac(ordered.map((key) => String(fields[key] ?? '')).join(''));
 }
-function createPaywayPurchaseForm({ transactionId, cents, user, collectionName }) {
+function createPaywayPurchaseForm({ transactionId, orderId = transactionId, cents, user, collectionName }) {
   assertPaywayReady();
   const tranId = String(transactionId || '').slice(0, 20);
   if (!tranId) throw bad('Missing PayWay transaction ID');
@@ -361,7 +362,7 @@ function createPaywayPurchaseForm({ transactionId, cents, user, collectionName }
     continue_success_url: '',
     return_deeplink: '',
     custom_fields: '',
-    return_params: JSON.stringify({ order_id: tranId, collection: collectionName }),
+    return_params: JSON.stringify({ order_id: String(orderId || tranId), transaction_id: tranId, collection: collectionName }),
     view_type: 'popup',
     payment_gate: '0',
     payout: '',
@@ -398,8 +399,11 @@ async function checkPaywayTransaction(tranId, expectedCents) {
   let result = null;
   try { result = JSON.parse(raw); } catch {}
   const gatewayCode = String(result?.status?.code ?? '');
+  const gatewayMessage = String(result?.status?.message || result?.message || raw || `HTTP ${response.status}`)
+    .replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 160);
   if (!response.ok || !result || !['00', '0'].includes(gatewayCode)) {
-    return { available: false, message: String(result?.status?.message || result?.message || raw || `HTTP ${response.status}`).replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 160) };
+    const notFound = gatewayCode === '5' || /transaction\s+not\s+found|not\s+found/i.test(gatewayMessage);
+    return { available: false, notFound, gatewayCode, message: gatewayMessage };
   }
   let data = result.data;
   if (Array.isArray(data)) data = data[0];
@@ -431,6 +435,111 @@ async function checkPaywayTransaction(tranId, expectedCents) {
     terminal: ['FAILED', 'DECLINED', 'CANCELLED', 'CANCELED', 'EXPIRED', 'REFUNDED'].includes(paymentStatus),
   };
 }
+async function closePaywayTransaction(tranId) {
+  assertPaywayReady();
+  const reqTime = paywayReqTime();
+  const merchantId = String(E.PAYWAY_MERCHANT_ID).trim();
+  const id = String(tranId || '').slice(0, 20);
+  if (!id) throw bad('Missing PayWay transaction ID', 400);
+  const body = { req_time: reqTime, merchant_id: merchantId, tran_id: id };
+  body.hash = paywayHmac(reqTime + merchantId + id);
+  let response;
+  try {
+    response = await fetch(PAYWAY_CLOSE_URL, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body), signal: AbortSignal.timeout(10000),
+    });
+  } catch (e) {
+    throw bad('Could not safely close the previous ABA payment attempt. Please try again later.', 503);
+  }
+  const raw = await response.text();
+  let result = null;
+  try { result = JSON.parse(raw); } catch {}
+  const code = String(result?.status?.code ?? '');
+  const message = String(result?.status?.message || result?.message || raw || `HTTP ${response.status}`)
+    .replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 160);
+  if (response.ok && result && ['0', '00'].includes(code)) return { closed: true };
+  if (code === '5' || /transaction\s+not\s+found|not\s+found/i.test(message)) return { closed: true, notFound: true };
+  console.warn('[payway] close transaction rejected', { code: code || null, message });
+  throw bad('ABA could not confirm that the previous payment was closed. Do not open another QR yet. ' + message, 409);
+}
+
+// ---------- Baray (hosted checkout, https://baray.io/llm.txt) ----------
+const BARAY_API = 'https://api.baray.io';
+const BARAY_SUCCESS_URL = String(E.BARAY_SUCCESS_URL || 'https://buymk.store/').trim();
+const BARAY_LIFETIME_MINUTES = Math.max(3, Math.min(15, Math.floor(Number(E.PAY_WINDOW_MINUTES) || 10)));
+function barayConfigStatus() {
+  const missing = ['BARAY_API_KEY', 'BARAY_SECRET_KEY', 'BARAY_IV'].filter((k) => !String(E[k] || '').trim());
+  if (!missing.length && Buffer.from(E.BARAY_SECRET_KEY, 'base64').length !== 32) missing.push('BARAY_SECRET_KEY (must decode to 32 bytes)');
+  if (!missing.length && Buffer.from(E.BARAY_IV, 'base64').length !== 16) missing.push('BARAY_IV (must decode to 16 bytes)');
+  return { ready: missing.length === 0, missing };
+}
+function assertBarayReady() {
+  const cfg = barayConfigStatus();
+  if (cfg.ready) return;
+  console.error('[baray] not configured. Missing:', cfg.missing.join(', '));
+  throw bad('Payment is not configured yet. Please try again later.', 503);
+}
+const barayKeys = () => [Buffer.from(E.BARAY_SECRET_KEY, 'base64'), Buffer.from(E.BARAY_IV, 'base64')];
+function barayEncrypt(payload) {
+  const x = crypto.createCipheriv('aes-256-cbc', ...barayKeys());
+  return Buffer.concat([x.update(JSON.stringify(payload), 'utf8'), x.final()]).toString('base64');
+}
+function barayDecrypt(text) {
+  const x = crypto.createDecipheriv('aes-256-cbc', ...barayKeys());
+  return Buffer.concat([x.update(String(text), 'base64'), x.final()]).toString('utf8');
+}
+async function createBarayPayment({ orderId, cents, back = '' }) {
+  assertBarayReady();
+  let r, j = null;
+  try {
+    r = await fetch(BARAY_API + '/pay', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-api-key': String(E.BARAY_API_KEY).trim() },
+      body: JSON.stringify({ data: barayEncrypt({
+        amount: (cents / 100).toFixed(2), currency: 'USD', order_id: orderId,
+        custom_success_url: BARAY_SUCCESS_URL.split('#')[0] + back, intent_lifetime: BARAY_LIFETIME_MINUTES,
+      }) }),
+      signal: AbortSignal.timeout(15000),
+    });
+    j = await r.json().catch(() => null);
+  } catch (e) {
+    console.error('[baray] create failed:', String(e?.message || e).slice(0, 160));
+    throw bad('Payment service is temporarily unavailable. Please try again.', 503);
+  }
+  const intentId = String(j?.intent_id || j?._id || '');
+  if (!r.ok || !intentId) {
+    console.error('[baray] create rejected:', { status: r.status, type: j?.type, message: j?.message });
+    throw bad('Could not start the payment. Please try again.', 503);
+  }
+  return {
+    provider: 'baray', intentId, checkoutUrl: String(j.checkout_url || 'https://pay.baray.io/' + intentId),
+    amount: cents / 100, currency: 'USD', expiresAt: Date.now() + BARAY_LIFETIME_MINUTES * 60e3, createdAt: new Date().toISOString(),
+  };
+}
+// Asks Baray (which confirms with the bank). Same result shape as checkPaywayTransaction.
+// The amount was fixed by this server when the intent was created.
+async function checkBarayPayment(intentId) {
+  if (!intentId) return { available: false, message: 'Missing intent ID' };
+  try {
+    const r = await fetch(BARAY_API + '/payments/check/intent', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ intent_id: intentId }), signal: AbortSignal.timeout(10000),
+    });
+    const j = await r.json().catch(() => null);
+    if (r.ok && j?.status === 'success') return { available: true, paid: true, paymentStatus: 'PAID' };
+    if (r.status === 422) return { available: true, paid: false, paymentStatus: 'PENDING' };
+    const message = String(j?.message || 'HTTP ' + r.status).slice(0, 160);
+    if (r.status === 400 && /not found|no attempts/i.test(message)) return { available: false, notFound: true, message };
+    return { available: false, message };
+  } catch (e) {
+    return { available: false, message: String(e?.message || e).slice(0, 160) };
+  }
+}
+const isGateway = (p) => p === 'payway' || p === 'baray';
+const checkGateway = (o) => (o.payment?.provider === 'baray'
+  ? checkBarayPayment(o.payment.intentId) : checkPaywayTransaction(o.payment.tranId, o.cents));
+
 async function qrForPayment(payment) {
   if (payment?.provider === 'payway') return payment.qrImage || (payment.qrString ? qrImg(payment.qrString) : null);
   return payment?.qrString ? qrImg(payment.qrString) : null;
@@ -684,11 +793,55 @@ async function reuseOrExpire(col, uid, match) {
   return reuse;
 }
 
+// ---------- Telegram alerts to the owner (notify only: never resends Robux) ----------
+const TG_TOKEN = String(E.TELEGRAM_BOT_TOKEN || '').trim(), TG_CHAT = String(E.TELEGRAM_ADMIN_CHAT_ID || '').trim();
+async function tellAdmin(text) {
+  if (!TG_TOKEN || !TG_CHAT) return false;
+  try {
+    const r = await fetch('https://api.telegram.org/bot' + TG_TOKEN + '/sendMessage', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ chat_id: TG_CHAT, text: text.slice(0, 3500) }), signal: AbortSignal.timeout(8000),
+    });
+    if (!r.ok) console.warn('[telegram] send failed: HTTP', r.status);
+    return r.ok;
+  } catch (e) { console.warn('[telegram] send failed:', e?.name || 'error'); return false; } // never log the URL: it holds the token
+}
+const alertText = (title, id, o, why) => `${title}\nOrder: ${id}\nRoblox: @${o.fields?.roblox || '?'}\nRobux: ${robuxOf(o)}\nPaid: $${(Number(o.cents || 0) / 100).toFixed(2)}${o.guest ? ' (guest)' : ''}\nReason: ${String(why || '-').slice(0, 300)}`;
+const processingSeen = new Map(); // order id -> first time seen as processing
+let alertBusy = false;
+async function alertStuckOrders() {
+  if (alertBusy || !TG_TOKEN || !TG_CHAT) return;
+  alertBusy = true;
+  try {
+    const snap = await db.collection('orders').where('auto', '==', true).where('status', 'in', ['pending', 'processing']).limit(200).get();
+    const live = new Set();
+    let sent = 0;
+    for (const d of snap.docs) {
+      const o = d.data();
+      let kind = o.stockWait ? 'stock' : 'review';
+      if (o.status === 'processing') {
+        live.add(d.id);
+        if (!processingSeen.has(d.id)) processingSeen.set(d.id, Date.now());
+        if (Date.now() - processingSeen.get(d.id) < 5 * 60e3) continue;
+        kind = 'stuck';
+      }
+      if (o.adminAlerted === kind || sent >= 10) continue;
+      const title = { stock: '⏳ Paid, waiting for stock', review: '⚠️ Paid, needs your review', stuck: '🚨 Stuck on processing. Check the supplier BEFORE resending' }[kind];
+      if (await tellAdmin(alertText(title, d.id, o, o.supplierError))) { await d.ref.update({ adminAlerted: kind }); sent++; }
+    }
+    for (const id of processingSeen.keys()) if (!live.has(id)) processingSeen.delete(id);
+  } finally { alertBusy = false; }
+}
+setInterval(() => alertStuckOrders().catch((e) => console.error('[alerts]', String(e?.message || e).slice(0, 160))), 60 * 1000).unref();
+
 // ---------- delivery / balance ----------
 async function creditBack(ref, o, why) {
+  let refunded = false;
   await db.runTransaction(async (t) => {
+    refunded = false;
     const s = await t.get(ref);
     if (s.data().credited) return;
+    refunded = true;
     const bref = db.collection('balances').doc(o.uid), b = await t.get(bref);
     t.set(bref, { cents: (b.exists ? b.data().cents || 0 : 0) + o.cents, updatedAt: new Date().toISOString() }, { merge: true });
     t.set(db.collection('balanceTx').doc(), { uid: o.uid, cents: o.cents, kind: 'refund', orderId: ref.id, at: new Date().toISOString() });
@@ -699,6 +852,7 @@ async function creditBack(ref, o, why) {
         : `💰 Money back: $${(o.cents / 100).toFixed(2)} has been added to your Tinhmk balance because we couldn't deliver your Robux. Use it on your next order, or chat with us to withdraw it. 💖`,
     });
   });
+  if (refunded) await tellAdmin(alertText('↩️ Refunded: delivery failed', ref.id, o, why));
 }
 // Same rewards the admin "Approve" button gives on manual orders: 1 free spin + bonus PTS (from config/shop).
 // Idempotent: safe to call many times (spinGranted / ptsAwarded flags on the order).
@@ -770,29 +924,64 @@ async function deliver(ref, o) {
   return review(ref, `supplier ${r.status} ${JSON.stringify(body)}`);
 }
 
+// Find the same still-open PayWay order before applying the new-QR flood guard.
+// Reopening it is handled by /api/pay/resume/:id, which closes the previous gateway
+// transaction and creates a fresh unique PayWay tran_id for the same Tinhmk order.
+async function findReusablePaywayOrder(uid, sig) {
+  const snap = await db.collection('orders').where('uid', '==', uid).where('status', '==', 'awaiting_payment').get();
+  return snap.docs.find((d) => {
+    const x = d.data();
+    return x.sig === sig && x.payment?.provider === 'payway' && Number(x.payment?.expiresAt || 0) > Date.now();
+  }) || null;
+}
+
 // ---------- pay with the selected gateway ----------
 app.post('/api/pay/create', auth, wrap(async (req, res) => {
   const p = await parseOrder(req.body), uid = req.user.uid;
   if (req.guest && p.robux > GUEST_MAX_ROBUX) throw bad(`Guests can buy up to ${GUEST_MAX_ROBUX.toLocaleString()} Robux per order. Please sign in for more.`);
   const sig = JSON.stringify([p.items.map((i) => [i.key, i.qty]), p.roblox, p.cents]);
-  // Never reuse an unpaid QR created by a different payment gateway. Older orders without
-  // payment.provider are legacy Bakong records.
-  const reuse = PAYMENT_PROVIDER === 'payway' ? null : await reuseOrExpire('orders', uid, (x) => x.sig === sig && (x.payment?.provider || 'bakong') === PAYMENT_PROVIDER);
-  if (reuse) return res.json({ orderId: reuse.id, qr: await qrForPayment(reuse.data().payment), expiresAt: reuse.data().payment.expiresAt, limited: !!reuse.data().payment?.needsCheck, provider: reuse.data().payment?.provider || 'bakong' });
+  if (PAYMENT_PROVIDER === 'payway') {
+    const existingPaywayOrder = await findReusablePaywayOrder(uid, sig);
+    if (existingPaywayOrder) {
+      const pay = existingPaywayOrder.data().payment;
+      return res.json({ orderId: existingPaywayOrder.id, provider: 'payway', resume: true,
+        qr: await qrForPayment(pay), amount: p.cents / 100, expiresAt: pay.expiresAt });
+    }
+  } else {
+    const reuse = await reuseOrExpire('orders', uid, (x) => x.sig === sig && (x.payment?.provider || 'bakong') === PAYMENT_PROVIDER);
+    if (reuse) return res.json({ orderId: reuse.id, qr: await qrForPayment(reuse.data().payment), expiresAt: reuse.data().payment.expiresAt, limited: !!reuse.data().payment?.needsCheck, provider: reuse.data().payment?.provider || 'bakong' });
+  }
+  if (PAYMENT_PROVIDER === 'baray') {
+    const open = await db.collection('orders').where('uid', '==', uid).where('status', '==', 'awaiting_payment').get();
+    const same = open.docs.find((d) => { const x = d.data(); return x.sig === sig && x.payment?.provider === 'baray' && x.payment.expiresAt > Date.now() + 60000; });
+    if (same) {
+      const pay = same.data().payment;
+      return res.json({ orderId: same.id, provider: 'baray', checkoutUrl: pay.checkoutUrl, expiresAt: pay.expiresAt });
+    }
+  }
   const stock = await supplierStock();   // only blocks when the supplier's stock is KNOWN and too low
   if (stock != null && p.robux > stock) throw bad('Sorry, Robux stock is too low for this amount right now. Please choose a smaller amount or try again later 💖', 409);
   guardNew(req, 'order');
   const ref = db.collection('orders').doc();
+  if (PAYMENT_PROVIDER === 'baray') {
+    const viewToken = crypto.randomBytes(12).toString('hex');
+    const k = await createBarayPayment({ orderId: ref.id, cents: p.cents, back: '#track=' + ref.id + '.' + viewToken });
+    await ref.set(orderDoc(req.user, p, 'awaiting_payment', {
+      sig, viewToken, ipHash: ipHash(req),
+      payment: { ref: '', bank: '', note: '', hasImage: false, ...k },
+    }));
+    return res.json({ orderId: ref.id, provider: 'baray', checkoutUrl: k.checkoutUrl, expiresAt: k.expiresAt });
+  }
   if (PAYMENT_PROVIDER === 'payway') {
-    const checkout = createPaywayPurchaseForm({ transactionId: ref.id, cents: p.cents, user: req.user, collectionName: 'orders' });
-    const expiresAt = Date.now() + PAYWAY_LIFETIME_MINUTES * 60 * 1000;
+    const k = await createPaywayQR({ transactionId: ref.id, cents: p.cents, user: req.user, collectionName: 'orders' });
+    const qr = await qrForPayment(k);
+    if (k.qrString) delete k.qrImage;   // the image can be rebuilt from the string; keep the order document small
     await ref.set(orderDoc(req.user, p, 'awaiting_payment', {
       sig, viewToken: crypto.randomBytes(12).toString('hex'), ipHash: ipHash(req),
-      payment: { ref: '', bank: '', note: '', hasImage: false, provider: 'payway', tranId: ref.id,
-        amount: checkout.amount, currency: checkout.currency, expiresAt,
-        createdAt: new Date().toISOString(), hostedCheckout: true },
+      payment: { ref: '', bank: '', note: '', hasImage: false, ...k },
     }));
-    return res.json({ orderId: ref.id, provider: 'payway', expiresAt, checkout: { action: checkout.action, fields: checkout.fields } });
+    await db.collection('paywayTransactions').doc(ref.id).set({ orderId: ref.id, collection: 'orders', active: true, createdAt: new Date().toISOString() });
+    return res.json({ orderId: ref.id, provider: 'payway', qr, amount: p.cents / 100, expiresAt: k.expiresAt });
   }
   assertBakongReady();
   blockIfLimited();
@@ -801,13 +990,70 @@ app.post('/api/pay/create', auth, wrap(async (req, res) => {
   res.json({ orderId: ref.id, qr: await qrImg(k.qrString), expiresAt: k.expiresAt, limited: bakongVerificationDelayed(), provider: 'bakong' });
 }));
 
-// Customer opened an unpaid order (<10 min) from their profile: show the SAME QR again (free, no new QR).
+// Resume an unpaid order. Bakong reuses its same QR; PayWay hosted checkout requires
+// a unique tran_id per Purchase request, so safely close the previous unpaid gateway
+// transaction and create a fresh payment attempt attached to the SAME Tinhmk order.
 app.post('/api/pay/resume/:id', auth, wrap(async (req, res) => {
   pollLimit(req);
-  const s = await db.collection('orders').doc(String(req.params.id)).get(), o = s.data();
-  if (!s.exists || o.uid !== req.user.uid || o.type !== 'robux') throw bad('Order not found', 404);
-  if (o.status !== 'awaiting_payment' || !(o.payment?.expiresAt > Date.now())) throw bad('This QR has expired', 410);
-  res.json({ orderId: s.id, qr: await qrForPayment(o.payment), expiresAt: o.payment.expiresAt, limited: !!o.needsCheck, provider: o.payment?.provider || 'bakong' });
+  const ref = db.collection('orders').doc(String(req.params.id));
+  const snap = await ref.get();
+  if (!snap.exists || snap.data().uid !== req.user.uid || snap.data().type !== 'robux') throw bad('Order not found', 404);
+  const o = snap.data();
+  if (o.status !== 'awaiting_payment' || !(o.payment?.expiresAt > Date.now())) throw bad('This payment session has expired. Please create a new order.', 410);
+
+  if (o.payment?.provider === 'baray') {
+    return res.json({ orderId: ref.id, provider: 'baray', checkoutUrl: o.payment.checkoutUrl, expiresAt: o.payment.expiresAt });
+  }
+
+  if (o.payment?.provider === 'payway') {
+    const saved = await qrForPayment(o.payment);
+    if (saved) return res.json({ orderId: ref.id, provider: 'payway', qr: saved, amount: o.cents / 100, expiresAt: o.payment.expiresAt });
+    // Older hosted-checkout orders have no saved QR.
+    const oldTranId = String(o.payment?.tranId || '').slice(0, 20);
+    if (!oldTranId) throw bad('This PayWay order is missing its transaction reference.', 409);
+
+    const previous = await checkPaywayTransaction(oldTranId, o.cents);
+    if (previous.available && previous.paid) {
+      const checked = await checkOrder(ref, o, true);
+      return res.json({ orderId: ref.id, provider: 'payway', state: checked.state || 'processing', paid: true });
+    }
+    if (!previous.notFound && !previous.available) {
+      throw bad('ABA could not verify the previous payment attempt. Please do not create another QR yet. ' + (previous.message || ''), 409);
+    }
+    if (previous.available && !previous.terminal) {
+      await closePaywayTransaction(oldTranId);
+    }
+
+    const newTranId = crypto.randomBytes(10).toString('hex').toUpperCase();
+    const checkout = createPaywayPurchaseForm({ transactionId: newTranId, orderId: ref.id, cents: o.cents, user: req.user, collectionName: 'orders' });
+    const expiresAt = Date.now() + PAYWAY_LIFETIME_MINUTES * 60 * 1000;
+    const now = new Date().toISOString();
+    const updated = await db.runTransaction(async (t) => {
+      const latest = await t.get(ref);
+      if (!latest.exists) throw bad('Order not found', 404);
+      const current = latest.data();
+      if (current.uid !== req.user.uid || current.status !== 'awaiting_payment' || current.payment?.tranId !== oldTranId) {
+        throw bad('This order changed while reopening payment. Refresh your orders and try again.', 409);
+      }
+      t.update(ref, {
+        'payment.tranId': newTranId,
+        'payment.expiresAt': expiresAt,
+        'payment.createdAt': now,
+        'payment.attempt': Number(current.payment?.attempt || 1) + 1,
+        'payment.hostedCheckout': true,
+        'payment.gatewayStatus': 'PENDING',
+        'payment.lastCheckedAt': FV.delete(),
+      });
+      return true;
+    });
+    if (!updated) throw bad('Could not reopen this payment.', 409);
+    await db.collection('paywayTransactions').doc(oldTranId).set({ orderId: ref.id, collection: 'orders', active: false, closedAt: now }, { merge: true });
+    await db.collection('paywayTransactions').doc(newTranId).set({ orderId: ref.id, collection: 'orders', active: true, createdAt: now });
+    return res.json({ orderId: ref.id, provider: 'payway', expiresAt, checkout: { action: checkout.action, fields: checkout.fields }, resumed: true });
+  }
+
+  res.json({ orderId: snap.id, qr: await qrForPayment(o.payment), expiresAt: o.payment.expiresAt,
+    limited: !!o.needsCheck, provider: o.payment?.provider || 'bakong' });
 }));
 
 // Customer cancels an unpaid order to change the cart. Verify with the original gateway first.
@@ -823,6 +1069,12 @@ app.post('/api/pay/cancel/:id', auth, wrap(async (req, res) => {
     const x = await t.get(ref);
     if (x.data().status === 'awaiting_payment') t.update(ref, { status: 'cancelled', cancelReason: 'customer', endedAt: new Date().toISOString() });
   });
+  if (o.payment?.provider === 'payway' && o.payment?.tranId) await closePaywayTransaction(o.payment.tranId).catch((e) => console.warn('[payway] close after cancel failed', String(e?.message || e).slice(0, 120)));
+  // Best effort: stop the Baray checkout link. A late payment is still picked up by the webhook.
+  if (o.payment?.provider === 'baray' && o.payment?.intentId) {
+    await fetch(BARAY_API + '/payments/cancel/' + encodeURIComponent(o.payment.intentId), { redirect: 'manual', signal: AbortSignal.timeout(8000) })
+      .catch((e) => console.warn('[baray] cancel failed', String(e?.message || e).slice(0, 120)));
+  }
   res.json({ ok: true });
 }));
 
@@ -830,7 +1082,7 @@ async function checkOrder(ref, stale, verifyWithBakong = true) {
   const snap = await ref.get();                                     // always judge the LATEST saved order, never a copy from earlier
   if (!snap.exists) return { state: 'expired' };
   const o = snap.data();
-  if (o.payment?.provider === 'payway') return checkPaywayOrder(ref, verifyWithBakong);
+  if (isGateway(o.payment?.provider)) return checkPaywayOrder(ref, verifyWithBakong);
   if (o.status !== 'awaiting_payment' || !o.payment?.md5) return stateOfDoc(o);   // approved / processing / cancelled / expired ...: no Bakong request
   // A real Bakong answer received AFTER the QR closed is required before an order may be expired.
   const lookedAfterExpiry = () => { const c = bakongCache.get(o.payment.md5); return !!(c && c.valid && c.at >= o.payment.expiresAt); };
@@ -905,10 +1157,15 @@ app.post('/api/topup/create', auth, member, wrap(async (req, res) => {
   // Keep top-up QR reuse scoped to the currently selected gateway as well.
   const reuse = await reuseOrExpire('topups', req.user.uid, (x) => x.cents === cents && (x.payment?.provider || 'bakong') === PAYMENT_PROVIDER);
   if (reuse) {
-    return res.json({ id: reuse.id, qr: await qrForPayment(reuse.data().payment), expiresAt: reuse.data().payment.expiresAt, limited: !!reuse.data().needsCheck, provider: reuse.data().payment?.provider || 'bakong' });
+    return res.json({ id: reuse.id, checkoutUrl: reuse.data().payment?.checkoutUrl, qr: await qrForPayment(reuse.data().payment), expiresAt: reuse.data().payment.expiresAt, limited: !!reuse.data().needsCheck, provider: reuse.data().payment?.provider || 'bakong' });
   }
   guardNew(req, 'topup');
   const ref = db.collection('topups').doc();
+  if (PAYMENT_PROVIDER === 'baray') {
+    const k = await createBarayPayment({ orderId: ref.id, cents, back: '#topup' });
+    await ref.set({ uid: req.user.uid, cents, status: 'awaiting_payment', date: new Date().toISOString(), payment: k });
+    return res.json({ id: ref.id, checkoutUrl: k.checkoutUrl, expiresAt: k.expiresAt, provider: 'baray' });
+  }
   if (PAYMENT_PROVIDER === 'payway') {
     const k = await createPaywayQR({ transactionId: ref.id, cents, user: req.user, collectionName: 'topups' });
     await ref.set({ uid: req.user.uid, cents, status: 'awaiting_payment', date: new Date().toISOString(), payment: k });
@@ -929,11 +1186,18 @@ async function checkPaywayOrder(ref, verifyNow = true) {
   const o = snap.data();
   if (!['awaiting_payment', 'expired', 'cancelled'].includes(o.status)) return stateOfDoc(o);
   if (!verifyNow) return o.status === 'awaiting_payment' ? { state: 'waiting' } : stateOfDoc(o);
-  const tranId = String(o.payment?.tranId || '');
+  const tranId = String(o.payment?.tranId || o.payment?.intentId || '');
   if (!tranId) return { state: 'limited', retryAt: Date.now() + 60000 };
   let check;
-  try { check = await checkPaywayTransaction(tranId, o.cents); }
+  try { check = await checkGateway(o); }
   catch (e) { check = { available: false, message: String(e?.message || e).slice(0, 160) }; }
+  if (!check.available && check.notFound) {
+    // ABA has no such transaction (popup never opened): nothing was paid. Never hold or revive it.
+    if (o.status !== 'awaiting_payment') return { state: 'expired' };
+    if (Date.now() <= Number(o.payment?.expiresAt || 0) + 60000) return { state: 'waiting' };
+    if (await updateIfAwaiting(ref, { status: 'expired', endedAt: new Date().toISOString(), needsCheck: false, verifyQueued: false })) return { state: 'expired' };
+    return { state: 'processing' };
+  }
   if (!check.available) {
     // A late callback can arrive after the QR expired. Re-queue the record if
     // PayWay is temporarily unreachable so the worker does not miss that payment.
@@ -1000,11 +1264,18 @@ async function checkPaywayTopup(ref, verifyNow = true) {
   if (o.status === 'paid') return { state: 'done', cents: o.cents };
   if (!['awaiting_payment', 'expired', 'cancelled'].includes(o.status)) return { state: o.status === 'pending' ? 'review' : 'expired' };
   if (!verifyNow) return { state: o.status === 'awaiting_payment' ? 'waiting' : 'expired' };
-  const tranId = String(o.payment?.tranId || '');
+  const tranId = String(o.payment?.tranId || o.payment?.intentId || '');
   if (!tranId) return { state: 'limited', retryAt: Date.now() + 60000 };
   let check;
-  try { check = await checkPaywayTransaction(tranId, o.cents); }
+  try { check = await checkGateway(o); }
   catch (e) { check = { available: false, message: String(e?.message || e).slice(0, 160) }; }
+  if (!check.available && check.notFound) {
+    // ABA has no such transaction (popup never opened): nothing was paid. Never hold or revive it.
+    if (o.status !== 'awaiting_payment') return { state: 'expired' };
+    if (Date.now() <= Number(o.payment?.expiresAt || 0) + 60000) return { state: 'waiting' };
+    if (await updateIfAwaiting(ref, { status: 'expired', endedAt: new Date().toISOString(), needsCheck: false, verifyQueued: false })) return { state: 'expired' };
+    return { state: 'processing' };
+  }
   if (!check.available) {
     if (['expired', 'cancelled'].includes(o.status)) {
       await db.runTransaction(async (t) => {
@@ -1073,13 +1344,28 @@ app.post('/api/payway/callback', wrap(async (req, res) => {
   if (!tranId) return res.status(400).send('Missing tran_id');
   if (limited('payway-callback:' + req.ip, 120, 60000)) return res.status(429).send('Too many callbacks');
   try {
-    const orderRef = db.collection('orders').doc(tranId);
-    const topupRef = db.collection('topups').doc(tranId);
-    const [orderSnap, topupSnap] = await Promise.all([orderRef.get(), topupRef.get()]);
-    if (orderSnap.exists && orderSnap.data().payment?.provider === 'payway') {
-      await checkOrder(orderRef, orderSnap.data(), true);
-    } else if (topupSnap.exists && topupSnap.data().payment?.provider === 'payway') {
-      await checkTopup(topupRef, topupSnap.data(), true);
+    const mappingSnap = await db.collection('paywayTransactions').doc(tranId).get();
+    const mapping = mappingSnap.exists ? mappingSnap.data() : null;
+    if (mapping && mapping.active === false) return res.status(200).send('Closed transaction');
+    if (mapping) {
+      const orderId = mapping.orderId || tranId;
+      if (mapping.collection === 'topups') {
+        const topupRef = db.collection('topups').doc(orderId), topupSnap = await topupRef.get();
+        if (topupSnap.exists && topupSnap.data().payment?.provider === 'payway' && topupSnap.data().payment?.tranId === tranId) {
+          await checkTopup(topupRef, topupSnap.data(), true);
+        }
+      } else {
+        const orderRef = db.collection('orders').doc(orderId), orderSnap = await orderRef.get();
+        if (orderSnap.exists && orderSnap.data().payment?.provider === 'payway' && orderSnap.data().payment?.tranId === tranId) {
+          await checkOrder(orderRef, orderSnap.data(), true);
+        }
+      }
+    } else {
+      // Backward-compatible lookup for older order/top-up records created before the mapping collection.
+      const orderRef = db.collection('orders').doc(tranId), topupRef = db.collection('topups').doc(tranId);
+      const [orderSnap, topupSnap] = await Promise.all([orderRef.get(), topupRef.get()]);
+      if (orderSnap.exists && orderSnap.data().payment?.provider === 'payway') await checkOrder(orderRef, orderSnap.data(), true);
+      else if (topupSnap.exists && topupSnap.data().payment?.provider === 'payway') await checkTopup(topupRef, topupSnap.data(), true);
     }
   } catch (e) {
     console.error('[payway] callback verification failed:', String(e?.message || e).slice(0, 160));
@@ -1089,11 +1375,30 @@ app.post('/api/payway/callback', wrap(async (req, res) => {
   return res.status(200).send('OK');
 }));
 
+// Baray webhook. Only encrypted_order_id is used, and the payment is re-checked with Baray before anything is released.
+// Order states are claimed in transactions, so duplicate or replayed deliveries cannot deliver or credit twice.
+app.post('/api/baray/webhook', wrap(async (req, res) => {
+  if (limited('baray-webhook:' + req.ip, 120, 60000)) return res.status(503).send('Busy');
+  if (!barayConfigStatus().ready) return res.status(503).send('Not configured');
+  let id = '';
+  try { id = barayDecrypt(req.body?.encrypted_order_id); } catch {}
+  if (!/^[A-Za-z0-9]{1,40}$/.test(id)) return res.status(400).send('Bad payload');
+  for (const [col, check] of [['orders', checkOrder], ['topups', checkTopup]]) {
+    const ref = db.collection(col).doc(id), snap = await ref.get();
+    if (!snap.exists || snap.data().payment?.provider !== 'baray') continue;
+    const result = await check(ref, snap.data(), true);
+    // Not confirmed yet: a 5xx makes Baray retry the delivery.
+    if (['limited', 'waiting'].includes(result.state)) return res.status(503).send('Retry');
+    return res.status(200).send('OK');
+  }
+  return res.status(200).send('Unknown order');
+}));
+
 async function checkTopup(ref, stale, verifyWithBakong = true) {
   const snap = await ref.get();                                     // latest saved top-up, never a stale copy
   if (!snap.exists) return { state: 'expired' };
   const o = snap.data();
-  if (o.payment?.provider === 'payway') return checkPaywayTopup(ref, verifyWithBakong);
+  if (isGateway(o.payment?.provider)) return checkPaywayTopup(ref, verifyWithBakong);
   if (o.status === 'paid') return { state: 'done', cents: o.cents };
   if (o.status !== 'awaiting_payment') return { state: 'expired' };   // cancelled / expired: no Bakong request
   if (!o.payment?.md5) throw new Error('Top-up record is missing its KHQR MD5');
@@ -1225,7 +1530,7 @@ app.post('/api/admin/order/:id/recheck', auth, wrap(async (req, res) => {
   const ref = db.collection('orders').doc(String(req.params.id)), s = await ref.get();
   if (!s.exists) throw bad('Order not found', 404);
   const o = s.data();
-  if (!o.auto || o.type !== 'robux' || !(o.payment?.md5 || (o.payment?.provider === 'payway' && o.payment?.tranId))) throw bad('This order does not have a supported automatic payment reference.');
+  if (!o.auto || o.type !== 'robux' || !(o.payment?.md5 || (o.payment?.provider === 'payway' && o.payment?.tranId) || (o.payment?.provider === 'baray' && o.payment?.intentId))) throw bad('This order does not have a supported automatic payment reference.');
   if (['expired', 'cancelled'].includes(o.status)) {
     await db.runTransaction(async (t) => {
       const x = await t.get(ref);
@@ -1316,13 +1621,13 @@ function manualVerifyOk(id) { if (Date.now() - (lastChecked.get(id) || 0) < 2000
 // this low-frequency worker recovers missed callbacks and temporary callback outages.
 let paywayWorkerBusy = false;
 async function sweepPaywayPending() {
-  if (PAYMENT_PROVIDER !== 'payway' || !paywayConfigStatus().ready || paywayWorkerBusy) return;
+  if (paywayWorkerBusy) return;
   paywayWorkerBusy = true;
   try {
     let processed = 0;
     for (const col of ['orders', 'topups']) {
       const snap = await db.collection(col)
-        .where('payment.provider', '==', 'payway')
+        .where('payment.provider', 'in', ['baray', 'payway'])
         .where('status', '==', 'awaiting_payment')
         .limit(50).get();
       for (const d of snap.docs) {
@@ -1526,7 +1831,8 @@ app.get('/api/order/track/:id', wrap(async (req, res) => {
   const k = String(req.query.k || ''), s = await db.collection('orders').doc(String(req.params.id)).get(), o = s.data();
   if (!s.exists || !o.viewToken || k.length !== o.viewToken.length || !crypto.timingSafeEqual(Buffer.from(k), Buffer.from(o.viewToken))) throw bad('Order not found', 404);
   res.json({ id: s.id, state: trackState(o), robux: robuxOf(o), usd: Number(o.total) || 0, roblox: maskName(o.fields?.roblox), date: o.date,
-    expiresAt: o.payment?.expiresAt || 0, refundUsd: o.credited ? Number(o.cents) / 100 : 0, guest: !!o.guest });
+    expiresAt: o.payment?.expiresAt || 0, refundUsd: o.credited ? Number(o.cents) / 100 : 0, guest: !!o.guest,
+    checkoutUrl: trackState(o) === 'waiting' ? o.payment?.checkoutUrl || '' : '' });
 }));
 
 // ---------- public reviews (from the 👍 / 😐 / 👎 feedback) ----------
@@ -1967,6 +2273,7 @@ app.get('/health/services', (_, res) => {
   res.json({
     server: 'ok',
     paymentProvider: PAYMENT_PROVIDER,
+    baray: barayConfigStatus(),
     supplierDryRun: SUPPLIER_DRY_RUN,
     payway: { configured: payway.ready, environment: payway.environment, missing: payway.missing },
     email: { ready: email.ready, providers: email.providers, missing: email.missing },
@@ -1990,6 +2297,7 @@ app.listen(E.PORT || 3000, () => {
     '| providers:', emailStatusAtStart.providers.join(',') || 'none',
     '| missing:', emailStatusAtStart.missing.join(',') || 'none');
   console.log('[startup] Active payment provider:', PAYMENT_PROVIDER);
+  console.log('[startup] Baray missing:', barayConfigStatus().missing.join(',') || 'none');
   console.log('[startup] PayWay configured:', paywayStatusAtStart.ready,
     '| environment:', paywayStatusAtStart.environment,
     '| missing:', paywayStatusAtStart.missing.join(',') || 'none');
@@ -1998,4 +2306,5 @@ app.listen(E.PORT || 3000, () => {
     '| App Check enforced:', E.ENFORCE_APP_CHECK === '1');
   console.log('[startup] Bakong worker tick:', Math.round(BAKONG_WORKER_TICK_MS / 1000) + 's', '| new-order check every:', Math.round(BAKONG_NEW_CHECK_MS / 1000) + 's', '| daily budget:', BAKONG_CHECKS_PER_DAY, '| 0 pending=no call, 1=single, 2-50=1 batch, 51-100=2 batches');
   console.log('[startup] Auto Robux server up');
+  tellAdmin('✅ Tinhmk server started. Order alerts are on.');
 });
