@@ -111,7 +111,7 @@ function normalizePricePairs(rows, fallback) {
   let source = [];
   if (Array.isArray(rows)) source = rows;
   else if (rows && typeof rows === 'object') {
-    const isRow = ['amount', 'robux', 'robuxAmount', 'quantity', 'units'].some((k) => k in rows) || ('key' in rows && ['price', 'usd', 'cost', 'value'].some((k) => k in rows));
+    const isRow = ['a', 'amount', 'robux', 'robuxAmount', 'quantity', 'units'].some((k) => k in rows) || ('key' in rows && ['price', 'usd', 'cost', 'value'].some((k) => k in rows));
     source = isRow ? [rows] : Object.entries(rows).map(([k, v]) =>
       Array.isArray(v) ? v : (v && typeof v === 'object' ? { amount: k, ...v } : [k, v]));
   }
@@ -120,8 +120,8 @@ function normalizePricePairs(rows, fallback) {
     let amount, price;
     if (Array.isArray(row)) { amount = row[0]; price = row[1]; }
     else if (row && typeof row === 'object') {
-      amount = row.amount ?? row.robux ?? row.robuxAmount ?? row.quantity ?? row.units ?? row.key;
-      price = row.price ?? row.usd ?? row.cost ?? row.amountUsd ?? row.priceUsd ?? row.usdPrice ?? row.total ?? row.value;
+      amount = row.a ?? row.amount ?? row.robux ?? row.robuxAmount ?? row.quantity ?? row.units ?? row.key;
+      price = row.p ?? row.price ?? row.usd ?? row.cost ?? row.amountUsd ?? row.priceUsd ?? row.usdPrice ?? row.total ?? row.value;
     }
     const a = Number(amount), p = Number(price);
     if (Number.isInteger(a) && a > 0 && Number.isFinite(p) && p > 0) pairs.push([a, p]);
