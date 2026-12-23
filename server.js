@@ -20,8 +20,6 @@ app.use(cors({ origin: (E.ALLOWED_ORIGIN || '').split(',').map((s) => s.trim().r
 const WINDOW_MS = (Number(E.PAY_WINDOW_MINUTES) || 10) * 60 * 1000;
 const MIN_RATE = Number(E.MIN_USD_PER_ROBUX || 0.0085); // fallback only when config/prices is missing
 const SUPPLIER_URL = 'https://buysellrobux.com/api/v1/robux/orders';
-// LOCAL TEST BUILD SAFETY: live supplier delivery is disabled unless explicitly set to 0.
-const SUPPLIER_DRY_RUN = E.SUPPLIER_DRY_RUN !== '0';
 const REF_PTS = 25, REF_MAX = 5, DAILY_PTS = 10;
 const DEFAULT_TIERS = [[50, .55], [100, .95], [200, 1.89], [300, 2.69], [400, 3.59], [500, 4.49], [600, 5.39], [700, 6.29], [800, 7.19], [1000, 8.99]];
 const bgBudgetUsed = () => limited('bg:global', Number(E.BAKONG_BG_CHECKS_PER_HOUR || 30), 3600e3);
@@ -831,7 +829,7 @@ async function alertStuckOrders() {
     let sent = 0;
     for (const d of snap.docs) {
       const o = d.data();
-      let kind = o.stockWait ? 'stock' : 'review';
+      let kind = o.stockWait || o.manualHold ? 'stock' : 'review';
       if (o.status === 'processing') {
         live.add(d.id);
         if (!processingSeen.has(d.id)) processingSeen.set(d.id, Date.now());
@@ -890,12 +888,12 @@ async function rewardOrder(ref) {
   });
 }
 const STOCK_RE = new RegExp(E.STOCK_ERROR_REGEX || 'out of stock|insufficient|not enough|no stock|unavailable|stock', 'i');
-const STOCK_WAIT_MS = (Number(E.STOCK_WAIT_HOURS) || 24) * 3600e3;
+const STOCK_WAIT_MS = (Number(E.STOCK_WAIT_HOURS) || 0) * 3600e3; // 0 = wait until stock is back (no auto refund)
 async function holdForStock(ref, o, why) {
   await ref.update({
     status: 'pending', stockWait: true, stockSince: o.stockSince || new Date().toISOString(),
     flags: FV.arrayUnion('waiting-stock'), supplierError: String(why).slice(0, 300),
-    delivery: '⏳ Your payment is received, but Robux stock is temporarily out. We will send your Robux automatically as soon as it is back (up to ' + Math.round(STOCK_WAIT_MS / 3600e3) + ' hours). If not, your money is added to your balance. 💖',
+    delivery: '⏳ Payment received. Robux stock is temporarily out, so your order is waiting. Please do not pay again. Your Robux will be sent as soon as possible. 💖',
   });
   return 'review';
 }
@@ -905,15 +903,9 @@ async function review(ref, msg) {
 }
 async function deliver(ref, o) {
   const username = o.fields.roblox, amount = robuxOf(o);
-  if (SUPPLIER_DRY_RUN) {
-    await ref.update({
-      status: 'pending',
-      flags: FV.arrayUnion('local-test-dry-run'),
-      delivery: '🧪 Local test mode: payment verification was reached, but real Robux delivery is disabled. No supplier request was sent.',
-    });
-    console.log('[delivery] local-test dry-run: skipped live supplier request', { id: ref.id, amount });
-    return 'test';
-  }
+  // Never send real Robux for a PayWay sandbox (fake money) payment.
+  if (o.payment?.provider === 'payway' && PAYWAY_ENV !== 'production') return review(ref, 'PayWay sandbox payment: not sent');
+  if (!E.SUPPLIER_API_KEY) return review(ref, 'SUPPLIER_API_KEY is missing: not sent');
   let r;
   try {
     r = await fetch(SUPPLIER_URL, {
@@ -925,12 +917,12 @@ async function deliver(ref, o) {
   if (r.ok) {
     await ref.update({
       status: 'approved', supplier: body,
-      delivery: `✅ Payment received! ${amount.toLocaleString()} Robux will arrive at @${username} within 5–10 minutes. Thank you for shopping with Tinhmk Store! 🎀`,
+      delivery: `✅ Successful! ${amount.toLocaleString()} Robux will arrive at @${username} within 5–10 minutes. Thank you for shopping with Tinhmk Store! 🎀`,
     });
     await rewardOrder(ref).catch((e) => console.error('[reward] failed', ref.id, String(e?.message || e).slice(0, 160)));
     return 'done';
   }
-  if (r.status >= 400 && r.status < 500 && ![408, 409, 429].includes(r.status)) {
+  if (r.status >= 400 && r.status < 500 && ![401, 403, 408, 409, 429].includes(r.status)) {
     if (STOCK_RE.test(JSON.stringify(body))) return holdForStock(ref, o, `supplier ${r.status} ${JSON.stringify(body)}`);
     await creditBack(ref, o, `supplier ${r.status} ${JSON.stringify(body)}`); return 'refunded';
   }
@@ -1605,11 +1597,11 @@ app.post('/api/admin/order/:id/confirm-paid', auth, wrap(async (req, res) => {
 
 // Paid orders waiting for stock: retry every 2 min; after STOCK_WAIT_HOURS refund to the customer's balance.
 async function retryStock() {
-  const snap = await db.collection('orders').where('stockWait', '==', true).limit(20).get();
+  const snap = await db.collection('orders').where('stockWait', '==', true).limit(200).get();
   for (const d of snap.docs) {
     const x = d.data();
     if (x.status !== 'pending') { await d.ref.update({ stockWait: false }); continue; }
-    if (Date.now() - new Date(x.stockSince || x.date).getTime() > STOCK_WAIT_MS) {
+    if (STOCK_WAIT_MS && Date.now() - new Date(x.stockSince || x.date).getTime() > STOCK_WAIT_MS) {
       await d.ref.update({ stockWait: false });
       await creditBack(d.ref, x, 'stock did not return in time'); continue;
     }
@@ -1623,6 +1615,41 @@ async function retryStock() {
   }
 }
 setInterval(() => retryStock().catch((e) => console.error('[stock retry]', String(e?.message || e).slice(0, 180))), 2 * 60 * 1000).unref();
+
+// ---------- manual sending while waiting for stock ----------
+app.get('/api/admin/stock-orders', auth, wrap(async (req, res) => {
+  requireAdmin(req);
+  const col = db.collection('orders');
+  const snaps = await Promise.all([col.where('stockWait', '==', true).limit(200).get(), col.where('manualHold', '==', true).limit(200).get()]);
+  const orders = snaps.flatMap((q) => q.docs).map((d) => {
+    const o = d.data();
+    return { id: d.id, roblox: String(o.fields?.roblox || ''), robux: robuxOf(o), usd: Number(o.cents || 0) / 100, since: o.stockSince || o.date, held: !!o.manualHold, by: o.manualBy || '' };
+  }).sort((a, b) => String(a.since).localeCompare(String(b.since)));
+  res.json({ orders });
+}));
+// hold = "I will send it" (stops auto send). sent = done by hand. auto = not sent, resume auto. refund = money back.
+app.post('/api/admin/order/:id/manual', auth, wrap(async (req, res) => {
+  requireAdmin(req);
+  const action = String(req.body?.action || '');
+  if (!['hold', 'sent', 'auto', 'refund'].includes(action)) throw bad('Unknown action');
+  const ref = db.collection('orders').doc(String(req.params.id));
+  await db.runTransaction(async (t) => {
+    const o = (await t.get(ref)).data();
+    const ok = o && o.status === 'pending' && !o.credited && (action === 'hold' ? o.stockWait : o.manualHold);
+    if (!ok) throw bad('This order changed (maybe already sent automatically). Refresh before doing anything.', 409);
+    if (action === 'hold') t.update(ref, { stockWait: false, manualHold: true, manualBy: req.user.email });
+    if (action === 'auto') t.update(ref, { stockWait: true, manualHold: false });
+    if (action === 'refund') t.update(ref, { status: 'processing', manualHold: false });
+    if (action === 'sent') t.update(ref, {
+      status: 'approved', manualHold: false, flags: FV.arrayUnion('sent-manually'),
+      delivery: `✅ Successful! ${robuxOf(o).toLocaleString()} Robux was sent to @${o.fields?.roblox || ''}. Thank you for shopping with Tinhmk Store! 🎀`,
+    });
+  });
+  await auditAdmin(req, 'manual-' + action, ref.id);
+  if (action === 'sent') await rewardOrder(ref).catch((e) => console.error('[reward] failed', ref.id, String(e?.message || e).slice(0, 160)));
+  if (action === 'refund') await creditBack(ref, (await ref.get()).data(), 'refunded by admin while waiting for stock');
+  res.json({ ok: true });
+}));
 
 // ---------- ONE shared checker for waiting QRs: hybrid schedule ----------
 //   0 pending orders       -> no Bakong request
@@ -1862,7 +1889,7 @@ function trackState(o) {
   if (o.credited) return 'refunded';
   if (o.status === 'rejected') return 'rejected';
   if (o.status === 'processing') return 'sending';
-  if (o.status === 'pending') return o.stockWait ? 'stock' : 'checking';
+  if (o.status === 'pending') return o.stockWait || o.manualHold ? 'stock' : 'checking';
   if (o.status === 'awaiting_payment') return o.payment?.expiresAt > Date.now() ? 'waiting' : 'expired';
   return o.status === 'cancelled' ? 'cancelled' : 'expired';
 }
@@ -2315,7 +2342,7 @@ app.get('/health/services', (_, res) => {
     server: 'ok',
     paymentProvider: PAYMENT_PROVIDER,
     baray: barayConfigStatus(),
-    supplierDryRun: SUPPLIER_DRY_RUN,
+    supplier: { live: true, keySet: !!E.SUPPLIER_API_KEY },
     payway: { configured: payway.ready, environment: payway.environment, missing: payway.missing },
     email: { ready: email.ready, providers: email.providers, missing: email.missing },
     bakong: {
