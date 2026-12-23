@@ -936,10 +936,16 @@ async function findReusablePaywayOrder(uid, sig) {
 }
 
 // ---------- pay with the selected gateway ----------
+const creatingOrders = new Set();
 app.post('/api/pay/create', auth, wrap(async (req, res) => {
   const p = await parseOrder(req.body), uid = req.user.uid;
   if (req.guest && p.robux > GUEST_MAX_ROBUX) throw bad(`Guests can buy up to ${GUEST_MAX_ROBUX.toLocaleString()} Robux per order. Please sign in for more.`);
-  const sig = JSON.stringify([p.items.map((i) => [i.key, i.qty]), p.roblox, p.cents]);
+  const sig = JSON.stringify([p.items.map((i) => [i.key, i.qty]), String(p.roblox).toLowerCase(), p.cents]);
+  // Two taps or two tabs at once must not create two payments for the same order.
+  const lock = uid + sig;
+  if (creatingOrders.has(lock)) throw bad('Your payment is already opening. Please wait a moment.', 429);
+  creatingOrders.add(lock);
+  res.once('close', () => creatingOrders.delete(lock));
   if (PAYMENT_PROVIDER === 'payway') {
     const existingPaywayOrder = await findReusablePaywayOrder(uid, sig);
     if (existingPaywayOrder) {
@@ -947,13 +953,13 @@ app.post('/api/pay/create', auth, wrap(async (req, res) => {
       return res.json({ orderId: existingPaywayOrder.id, provider: 'payway', resume: true,
         qr: await qrForPayment(pay), amount: p.cents / 100, expiresAt: pay.expiresAt });
     }
-  } else {
+  } else if (PAYMENT_PROVIDER !== 'baray') {
     const reuse = await reuseOrExpire('orders', uid, (x) => x.sig === sig && (x.payment?.provider || 'bakong') === PAYMENT_PROVIDER);
     if (reuse) return res.json({ orderId: reuse.id, qr: await qrForPayment(reuse.data().payment), expiresAt: reuse.data().payment.expiresAt, limited: !!reuse.data().payment?.needsCheck, provider: reuse.data().payment?.provider || 'bakong' });
   }
   if (PAYMENT_PROVIDER === 'baray') {
     const open = await db.collection('orders').where('uid', '==', uid).where('status', '==', 'awaiting_payment').get();
-    const same = open.docs.find((d) => { const x = d.data(); return x.sig === sig && x.payment?.provider === 'baray' && x.payment.expiresAt > Date.now() + 60000; });
+    const same = open.docs.find((d) => { const x = d.data(); return x.sig === sig && x.payment?.provider === 'baray' && x.payment.expiresAt > Date.now() + 10000; });
     if (same) {
       const pay = same.data().payment;
       return res.json({ orderId: same.id, provider: 'baray', checkoutUrl: pay.checkoutUrl, expiresAt: pay.expiresAt });
