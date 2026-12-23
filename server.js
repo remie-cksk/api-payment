@@ -536,6 +536,19 @@ async function checkBarayPayment(intentId) {
     return { available: false, message: String(e?.message || e).slice(0, 160) };
   }
 }
+// A cancelled or dead intent cannot be reused. POST /pay with the same order_id returns the
+// pending intent if it is still alive ("existing"), otherwise a new one.
+async function liveBarayPayment(ref, o) {
+  const old = o.payment, state = await checkBarayPayment(old.intentId);
+  if (state.paid) return { paid: true, ...old };          // never open a second payment for a paid order
+  if (!state.available && !state.notFound) return old;    // status unknown: keep the current link
+  const back = ref.parent.id === 'topups' ? '#topup' : '#track=' + ref.id + '.' + o.viewToken;
+  const k = await createBarayPayment({ orderId: ref.id, cents: o.cents, back });
+  if (k.intentId === old.intentId) return old;
+  const payment = { ...old, ...k };
+  await ref.update({ payment });
+  return payment;
+}
 const isGateway = (p) => p === 'payway' || p === 'baray';
 const checkGateway = (o) => (o.payment?.provider === 'baray'
   ? checkBarayPayment(o.payment.intentId) : checkPaywayTransaction(o.payment.tranId, o.cents));
@@ -961,7 +974,8 @@ app.post('/api/pay/create', auth, wrap(async (req, res) => {
     const open = await db.collection('orders').where('uid', '==', uid).where('status', '==', 'awaiting_payment').get();
     const same = open.docs.find((d) => { const x = d.data(); return x.sig === sig && x.payment?.provider === 'baray' && x.payment.expiresAt > Date.now() + 10000; });
     if (same) {
-      const pay = same.data().payment;
+      const pay = await liveBarayPayment(same.ref, same.data());
+      if (pay.paid) { await checkOrder(same.ref, same.data(), true); return res.json({ orderId: same.id, paid: true, state: 'processing' }); }
       return res.json({ orderId: same.id, provider: 'baray', checkoutUrl: pay.checkoutUrl, expiresAt: pay.expiresAt });
     }
   }
@@ -1008,7 +1022,9 @@ app.post('/api/pay/resume/:id', auth, wrap(async (req, res) => {
   if (o.status !== 'awaiting_payment' || !(o.payment?.expiresAt > Date.now())) throw bad('This payment session has expired. Please create a new order.', 410);
 
   if (o.payment?.provider === 'baray') {
-    return res.json({ orderId: ref.id, provider: 'baray', checkoutUrl: o.payment.checkoutUrl, expiresAt: o.payment.expiresAt });
+    const pay = await liveBarayPayment(ref, o);
+    if (pay.paid) { await checkOrder(ref, o, true); return res.json({ orderId: ref.id, paid: true, state: 'processing' }); }
+    return res.json({ orderId: ref.id, provider: 'baray', checkoutUrl: pay.checkoutUrl, expiresAt: pay.expiresAt });
   }
 
   if (o.payment?.provider === 'payway') {
@@ -1163,6 +1179,10 @@ app.post('/api/topup/create', auth, member, wrap(async (req, res) => {
   // Keep top-up QR reuse scoped to the currently selected gateway as well.
   const reuse = await reuseOrExpire('topups', req.user.uid, (x) => x.cents === cents && (x.payment?.provider || 'bakong') === PAYMENT_PROVIDER);
   if (reuse) {
+    if (reuse.data().payment?.provider === 'baray') {
+      const pay = await liveBarayPayment(reuse.ref || db.collection('topups').doc(reuse.id), reuse.data());
+      if (!pay.paid) return res.json({ id: reuse.id, provider: 'baray', checkoutUrl: pay.checkoutUrl, expiresAt: pay.expiresAt });
+    }
     return res.json({ id: reuse.id, checkoutUrl: reuse.data().payment?.checkoutUrl, qr: await qrForPayment(reuse.data().payment), expiresAt: reuse.data().payment.expiresAt, limited: !!reuse.data().needsCheck, provider: reuse.data().payment?.provider || 'bakong' });
   }
   guardNew(req, 'topup');
@@ -1379,6 +1399,17 @@ app.post('/api/payway/callback', wrap(async (req, res) => {
   // Acknowledge the notification; periodic reconciliation and the customer status
   // endpoint will retry verification if PayWay's check API is temporarily unavailable.
   return res.status(200).send('OK');
+}));
+
+app.post('/api/order/pay/:id', wrap(async (req, res) => {
+  pollLimit(req);
+  const ref = db.collection('orders').doc(String(req.params.id).slice(0, 40)), snap = await ref.get();
+  const o = snap.exists ? snap.data() : null;
+  if (!o || !o.viewToken || req.body?.k !== o.viewToken) throw bad('Order not found', 404);
+  if (o.status !== 'awaiting_payment' || o.payment?.provider !== 'baray' || !(o.payment.expiresAt > Date.now())) throw bad('This payment has expired. Please create a new order.', 410);
+  const pay = await liveBarayPayment(ref, o);
+  if (pay.paid) await checkOrder(ref, o, true);
+  res.json({ paid: !!pay.paid, checkoutUrl: pay.paid ? '' : pay.checkoutUrl });
 }));
 
 // Baray webhook. Only encrypted_order_id is used, and the payment is re-checked with Baray before anything is released.
