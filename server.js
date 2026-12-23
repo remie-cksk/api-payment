@@ -1651,6 +1651,24 @@ app.post('/api/admin/order/:id/manual', auth, wrap(async (req, res) => {
   res.json({ ok: true });
 }));
 
+// After the owner reviewed a paid order (and checked the supplier), send it through the supplier.
+app.post('/api/admin/order/:id/send', auth, wrap(async (req, res) => {
+  requireAdmin(req);
+  if (limited('adm:send:' + req.user.uid, 30, 3600e3)) throw bad('Too many sends. Please wait a while.', 429);
+  const ref = db.collection('orders').doc(String(req.params.id));
+  await db.runTransaction(async (t) => {          // claim once, so two taps can never send twice
+    const o = (await t.get(ref)).data();
+    const paid = o && (o.payment?.paid || o.paidWith === 'balance');
+    if (!paid || !o.auto || o.type !== 'robux' || o.status !== 'pending' || o.credited || o.stockWait || o.manualHold || !(o.flags || []).includes('paid-needs-review'))
+      throw bad('This order cannot be sent now. It may already be sent or waiting for stock.', 409);
+    t.update(ref, { status: 'processing', flags: FV.arrayRemove('paid-needs-review') });
+  });
+  await auditAdmin(req, 'send-after-review', ref.id);
+  const state = await deliver(ref, (await ref.get()).data());
+  const o = (await ref.get()).data();
+  res.json({ state, status: o.status, waiting: !!o.stockWait, reason: o.status === 'approved' ? '' : String(o.supplierError || '') });
+}));
+
 // ---------- ONE shared checker for waiting QRs: hybrid schedule ----------
 //   0 pending orders       -> no Bakong request
 //   1 pending order        -> 1 request for that single MD5
