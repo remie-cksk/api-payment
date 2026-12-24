@@ -146,6 +146,37 @@ async function minCents(robux, promo) {
   return Math.floor(robux * rate * (1 - disc) * 100) - 1;
 }
 
+// Roblox receiving limits. The customer's own answer only WARNS (they may continue). A limit that the
+// supplier has actually rejected is remembered for 30 days and BLOCKS, whatever the customer picks.
+const limitKey = (name) => String(name || '').trim().toLowerCase();
+async function checkRobloxLimit(body, p) {
+  const num = (v) => Math.max(0, Math.floor(Number(v) || 0));
+  if (!(p.robux > 0) || !limitKey(p.roblox)) return;
+  const seen = await db.collection('robloxLimits').doc(limitKey(p.roblox)).get();
+  const confirmed = seen.exists && Date.now() - seen.data().at < 30 * 864e5;
+  const warnDaily = body?.confirmLimit === true ? 0 : num(body?.limit?.daily);
+  const warnMonthly = body?.confirmLimit === true ? 0 : num(body?.limit?.monthly);
+  if (!confirmed && !warnDaily && !warnMonthly) return;
+  const snap = await db.collection('orders').where('fields.roblox', '==', p.roblox).get();
+  let day = 0, month = 0;
+  for (const d of snap.docs) {
+    const o = d.data(), age = Date.now() - new Date(o.date).getTime();
+    const open = o.status === 'awaiting_payment' && Number(o.payment?.expiresAt || 0) > Date.now()
+      && robuxOf(o) !== p.robux; // the same unpaid order is reopened, so it is not counted twice
+    if (!open && !['approved', 'processing'].includes(o.status)) continue; // held orders were not delivered
+    if (age < 864e5) day += robuxOf(o);
+    if (age < 30 * 864e5) month += robuxOf(o);
+  }
+  if (confirmed) { // standard account: 500 a day, 1,000 in 30 days
+    const left = Math.max(0, Math.min(500 - day, 1000 - month));
+    if (p.robux > left) throw bad(`Roblox limit (confirmed): @${p.roblox} was refused for a receiving limit. Up to ${left} Robux can be ordered now.`);
+    return;
+  }
+  const monthLeft = warnMonthly ? Math.max(0, warnMonthly - month - num(body.limit.used)) : Infinity;
+  const dayLeft = warnDaily ? Math.max(0, warnDaily - day) : Infinity;
+  if (p.robux > Math.min(dayLeft, monthLeft)) throw bad(`Roblox limit: @${p.roblox} may receive only ${Math.min(dayLeft, monthLeft)} more Robux ${monthLeft < dayLeft ? 'this month' : 'today'}.`);
+}
+
 async function parseOrder(b) {
   const roblox = String(b.roblox || '').trim().replace(/^@/, '');
   if (!/^[A-Za-z0-9_]{3,20}$/.test(roblox)) throw bad('Invalid Roblox username');
@@ -923,6 +954,10 @@ async function deliver(ref, o) {
     return 'done';
   }
   if (r.status >= 400 && r.status < 500 && ![401, 403, 408, 409, 429].includes(r.status)) {
+    if (/(receiv|transfer)[^"]{0,40}limit|limit[^"]{0,40}(receiv|transfer)|cannot receive/i.test(JSON.stringify(body))) {
+      await db.collection('robloxLimits').doc(limitKey(username)).set({ at: Date.now(), order: ref.id }).catch((e) => console.error('[limit] save failed', e.message));
+    }
+    if (/limit/i.test(JSON.stringify(body))) return review(ref, `supplier limit ${r.status} ${JSON.stringify(body)}`);
     if (STOCK_RE.test(JSON.stringify(body))) return holdForStock(ref, o, `supplier ${r.status} ${JSON.stringify(body)}`);
     await creditBack(ref, o, `supplier ${r.status} ${JSON.stringify(body)}`); return 'refunded';
   }
@@ -944,6 +979,7 @@ async function findReusablePaywayOrder(uid, sig) {
 const creatingOrders = new Set();
 app.post('/api/pay/create', auth, wrap(async (req, res) => {
   const p = await parseOrder(req.body), uid = req.user.uid;
+  await checkRobloxLimit(req.body, p);
   if (req.guest && p.robux > GUEST_MAX_ROBUX) throw bad(`Guests can buy up to ${GUEST_MAX_ROBUX.toLocaleString()} Robux per order. Please sign in for more.`);
   const sig = JSON.stringify([p.items.map((i) => [i.key, i.qty]), String(p.roblox).toLowerCase(), p.cents]);
   // Two taps or two tabs at once must not create two payments for the same order.
@@ -1151,6 +1187,7 @@ app.get('/api/pay/status/:id', auth, wrap(async (req, res) => {
 // ---------- pay from balance ----------
 app.post('/api/pay/balance', auth, member, wrap(async (req, res) => {
   const p = await parseOrder(req.body);
+  await checkRobloxLimit(req.body, p);
   guardNew(req, 'order');
   const bref = db.collection('balances').doc(req.user.uid), ref = db.collection('orders').doc();
   await db.runTransaction(async (t) => {
