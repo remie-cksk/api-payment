@@ -936,11 +936,13 @@ async function deliver(ref, o) {
   const username = o.fields.roblox, amount = robuxOf(o);
   // Never send real Robux for a PayWay sandbox (fake money) payment.
   if (o.payment?.provider === 'payway' && PAYWAY_ENV !== 'production') return review(ref, 'PayWay sandbox payment: not sent');
+  // Only a live Baray key means real money arrived. Never send real Robux for a test payment.
+  if (o.payment?.provider === 'baray' && !String(E.BARAY_API_KEY || '').trim().startsWith('pk_prod_')) return review(ref, 'Baray test key: not sent');
   if (!E.SUPPLIER_API_KEY) return review(ref, 'SUPPLIER_API_KEY is missing: not sent');
   let r;
   try {
     r = await fetch(SUPPLIER_URL, {
-      method: 'POST', headers: { Authorization: 'Bearer ' + E.SUPPLIER_API_KEY, 'Content-Type': 'application/json' },
+      method: 'POST', redirect: 'manual', headers: { Authorization: 'Bearer ' + E.SUPPLIER_API_KEY, 'Content-Type': 'application/json' },
       body: JSON.stringify({ username, amount, external_id: ref.id }), signal: AbortSignal.timeout(20000),
     });
   } catch (e) { return review(ref, 'network: ' + e.message); } // unknown outcome: never auto-refund
@@ -1189,6 +1191,11 @@ app.post('/api/pay/balance', auth, member, wrap(async (req, res) => {
   const p = await parseOrder(req.body);
   await checkRobloxLimit(req.body, p);
   guardNew(req, 'order');
+  // A double tap (or two tabs) must not charge twice and send the Robux twice.
+  const lock = 'bal:' + req.user.uid;
+  if (creatingOrders.has(lock)) throw bad('Your order is already processing. Please wait a moment.', 429);
+  creatingOrders.add(lock);
+  res.once('close', () => creatingOrders.delete(lock));
   const bref = db.collection('balances').doc(req.user.uid), ref = db.collection('orders').doc();
   await db.runTransaction(async (t) => {
     const b = await t.get(bref), have = b.exists ? b.data().cents || 0 : 0;
