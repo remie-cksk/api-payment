@@ -939,6 +939,8 @@ async function deliver(ref, o) {
   // Only a live Baray key means real money arrived. Never send real Robux for a test payment.
   if (o.payment?.provider === 'baray' && !String(E.BARAY_API_KEY || '').trim().startsWith('pk_prod_')) return review(ref, 'Baray test key: not sent');
   if (!E.SUPPLIER_API_KEY) return review(ref, 'SUPPLIER_API_KEY is missing: not sent');
+  const inStock = await supplierStock().catch(() => null); // null = unknown, then just try
+  if (inStock !== null && inStock < amount) return holdForStock(ref, o, `supplier stock ${inStock} is below ${amount}`);
   let r;
   try {
     r = await fetch(SUPPLIER_URL, {
@@ -959,6 +961,7 @@ async function deliver(ref, o) {
     if (/(receiv|transfer)[^"]{0,40}limit|limit[^"]{0,40}(receiv|transfer)|cannot receive/i.test(JSON.stringify(body))) {
       await db.collection('robloxLimits').doc(limitKey(username)).set({ at: Date.now(), order: ref.id }).catch((e) => console.error('[limit] save failed', e.message));
     }
+    if (/out of stock|no stock|insufficient stock|stock limit/i.test(JSON.stringify(body))) return holdForStock(ref, o, `supplier ${r.status} ${JSON.stringify(body)}`);
     if (/limit/i.test(JSON.stringify(body))) return review(ref, `supplier limit ${r.status} ${JSON.stringify(body)}`);
     if (STOCK_RE.test(JSON.stringify(body))) return holdForStock(ref, o, `supplier ${r.status} ${JSON.stringify(body)}`);
     await creditBack(ref, o, `supplier ${r.status} ${JSON.stringify(body)}`); return 'refunded';
@@ -1649,6 +1652,8 @@ async function retryStock() {
       await d.ref.update({ stockWait: false });
       await creditBack(d.ref, x, 'stock did not return in time'); continue;
     }
+    const inStock = await supplierStock().catch(() => null);
+    if (inStock !== null && inStock < robuxOf(x)) continue;
     const claimed = await db.runTransaction(async (t) => {
       const c = (await t.get(d.ref)).data();
       if (!c || c.status !== 'pending' || !c.stockWait) return false;
