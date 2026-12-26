@@ -1751,6 +1751,41 @@ app.post('/api/admin/reseller', auth, wrap(async (req, res) => {
   res.json({ emails, tiers });
 }));
 
+app.get('/api/stock-status', wrap(async (req, res) => {
+  pollLimit(req);
+  const n = await supplierStock().catch(() => null); // only yes/no is public, never the number
+  res.json({ ready: n === null ? null : n >= (Number(E.STOCK_READY_MIN) || 500) });
+}));
+
+// Customer asks for help with an order: the owner gets the real details from the server, not a screenshot.
+app.post('/api/order/support/:id', wrap(async (req, res) => {
+  const ref = db.collection('orders').doc(String(req.params.id).slice(0, 40)), snap = await ref.get();
+  const o = snap.exists ? snap.data() : null;
+  if (!o || !o.viewToken || req.body?.k !== o.viewToken) throw bad('Order not found', 404);
+  if (limited('support:' + ref.id, 3, 3600000) || limited('support-ip:' + req.ip, 10, 3600000)) return res.json({ ok: true });
+  await tellAdmin(alertText('💬 Customer is contacting support', ref.id, o, `status ${o.status}${o.payment?.paidAt ? ', paid ' + o.payment.paidAt : ''}`));
+  res.json({ ok: true });
+}));
+
+// ---------- nightly summary at 21:00 Cambodia time ----------
+async function dailySummary() {
+  const now = new Date(Date.now() + 7 * 3600e3), day = now.toISOString().slice(0, 10);
+  if (!TG_TOKEN || !TG_CHAT || now.getUTCHours() < 21) return;
+  const mark = db.collection('private').doc('summary');
+  const mine = await db.runTransaction(async (t) => {
+    if ((await t.get(mark)).data()?.day === day) return false;
+    t.set(mark, { day });
+    return true;
+  });
+  if (!mine) return;
+  const sales = (await db.collection('accounting').where('date', '==', day).get()).docs.map((d) => d.data()).filter((x) => x.kind === 'sale' && !x.undone);
+  const sum = (k) => sales.reduce((n, x) => n + (Number(x[k]) || 0), 0);
+  const open = (await db.collection('orders').where('status', 'in', ['pending', 'processing']).limit(200).get()).size;
+  const stock = await supplierStock().catch(() => null);
+  await tellAdmin(`📊 Tinhmk summary ${day}\nSales: ${sales.length}\nRevenue: $${sum('revenue').toFixed(2)}\nProfit: $${(sum('revenue') - sum('cost')).toFixed(2)}\nOrders still waiting: ${open}\nSupplier stock: ${stock === null ? 'unknown' : stock + ' Robux'}`);
+}
+setInterval(() => dailySummary().catch((e) => console.error('[summary]', String(e?.message || e).slice(0, 160))), 5 * 60 * 1000).unref();
+
 app.post('/api/admin/stock-check', auth, wrap(async (req, res) => {
   requireAdmin(req);
   if (limited('adm:stock:' + req.user.uid, 10, 60000)) throw bad('Please wait a moment.', 429);
