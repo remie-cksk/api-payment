@@ -972,6 +972,10 @@ async function deliver(ref, o) {
     stockCache.at = 0; // stock just changed: read it again before the next send
     return 'done';
   }
+  // The supplier says it plainly (it uses HTTP 409): nothing was sent, so wait for stock and try again.
+  if (String(body?.error?.code || body?.code || '').toLowerCase() === 'out_of_stock') {
+    return holdForStock(ref, o, `supplier ${r.status} out_of_stock`);
+  }
   if (r.status >= 400 && r.status < 500 && ![401, 403, 408, 409, 429].includes(r.status)) {
     if (/(receiv|transfer)[^"]{0,40}limit|limit[^"]{0,40}(receiv|transfer)|cannot receive/i.test(JSON.stringify(body))) {
       await db.collection('robloxLimits').doc(limitKey(username)).set({ at: Date.now(), order: ref.id }).catch((e) => console.error('[limit] save failed', e.message));
