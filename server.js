@@ -177,7 +177,33 @@ async function checkRobloxLimit(body, p) {
   if (p.robux > Math.min(dayLeft, monthLeft)) throw bad(`Roblox limit: @${p.roblox} may receive only ${Math.min(dayLeft, monthLeft)} more Robux ${monthLeft < dayLeft ? 'this month' : 'today'}.`);
 }
 
-async function parseOrder(b) {
+// ---------- reseller (supplier) prices: only for verified emails the admin added ----------
+const resellerDoc = () => db.collection('private').doc('reseller'); // clients cannot read this (rules deny by default)
+async function resellerPrices(user) {
+  if (!user || user.guest || !user.email_verified || !user.email) return null; // unverified emails can be faked
+  const d = (await resellerDoc().get()).data();
+  if (!d?.tiers?.length || !(d.emails || []).includes(user.email.toLowerCase())) return null;
+  return d.tiers.map((t) => [Number(t.a), Number(t.p)]);
+}
+// Same formula as the shop page: per amount, the lower of the reseller price and the normal price.
+async function resellerCents(items, special) {
+  const c = await pricesCfg();
+  const sale = c.sale && c.sale.pct > 0 && new Date(c.sale.until) > new Date() ? Number(c.sale.pct) : 0;
+  const mine = new Map(special);
+  const tiers = normalizePricePairs(c.tiers, DEFAULT_TIERS).map(([a, p]) => {
+    const list = Math.round(p * (1 - sale / 100) * 100) / 100;
+    return [a, mine.has(a) ? Math.min(mine.get(a), list) : list];
+  }).sort((x, y) => x[0] - y[0]);
+  const unit = (a) => {
+    const exact = tiers.find(([t]) => t === a);
+    if (exact) return exact[1];
+    const near = [...tiers].reverse().find(([t]) => t <= a) || tiers[0];
+    return a * near[1] / near[0];
+  };
+  return items.reduce((sum, i) => sum + Math.round(unit(Number(i.key)) * 100) * i.qty, 0);
+}
+
+async function parseOrder(b, user) {
   const roblox = String(b.roblox || '').trim().replace(/^@/, '');
   if (!/^[A-Za-z0-9_]{3,20}$/.test(roblox)) throw bad('Invalid Roblox username');
   if (!Array.isArray(b.items) || !b.items.length || b.items.length > 20) throw bad('Bad items');
@@ -190,6 +216,10 @@ async function parseOrder(b) {
   const cents = Math.round(Number(b.total) * 100);
   if (robux < 50 || robux > 10000) throw bad('Amount must be 50 to 10,000 Robux');
   const promo = String(b.promo || '').slice(0, 30);
+  const special = await resellerPrices(user);
+  if (special) { // the server sets the price: no promo or points on top
+    return { roblox, items, robux, cents: await resellerCents(items, special), title: String('Robux ' + robux + ' (reseller)'), promo: '' };
+  }
   if (!Number.isFinite(cents) || cents <= 0 || cents < await minCents(robux, promo)) throw bad('Price mismatch');
   return { roblox, items, robux, cents, title: String(b.title || 'Robux ' + robux).slice(0, 80), promo };
 }
@@ -1003,7 +1033,7 @@ async function findReusablePaywayOrder(uid, sig) {
 // ---------- pay with the selected gateway ----------
 const creatingOrders = new Set();
 app.post('/api/pay/create', auth, wrap(async (req, res) => {
-  const p = await parseOrder(req.body), uid = req.user.uid;
+  const p = await parseOrder(req.body, req.user), uid = req.user.uid;
   await checkRobloxLimit(req.body, p);
   if (req.guest && p.robux > GUEST_MAX_ROBUX) throw bad(`Guests can buy up to ${GUEST_MAX_ROBUX.toLocaleString()} Robux per order. Please sign in for more.`);
   const sig = JSON.stringify([p.items.map((i) => [i.key, i.qty]), String(p.roblox).toLowerCase(), p.cents]);
@@ -1211,7 +1241,7 @@ app.get('/api/pay/status/:id', auth, wrap(async (req, res) => {
 
 // ---------- pay from balance ----------
 app.post('/api/pay/balance', auth, member, wrap(async (req, res) => {
-  const p = await parseOrder(req.body);
+  const p = await parseOrder(req.body, req.user);
   await checkRobloxLimit(req.body, p);
   guardNew(req, 'order');
   // A double tap (or two tabs) must not charge twice and send the Robux twice.
@@ -1701,6 +1731,26 @@ async function retryStock() {
 setInterval(() => retryStock().catch((e) => console.error('[stock retry]', String(e?.message || e).slice(0, 180))), 60 * 1000).unref();
 
 // ---------- manual sending while waiting for stock ----------
+app.get('/api/reseller/me', auth, wrap(async (req, res) => {
+  const t = await resellerPrices(req.user);
+  res.json({ tiers: t ? t.map(([a, p]) => ({ a, p })) : null });
+}));
+app.get('/api/admin/reseller', auth, wrap(async (req, res) => {
+  requireAdmin(req);
+  const d = (await resellerDoc().get()).data() || {};
+  res.json({ emails: d.emails || [], tiers: d.tiers || [] });
+}));
+app.post('/api/admin/reseller', auth, wrap(async (req, res) => {
+  requireAdmin(req);
+  const emails = [...new Set((Array.isArray(req.body?.emails) ? req.body.emails : []).map((e) => String(e).trim().toLowerCase())
+    .filter((e) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e)))].slice(0, 500);
+  const tiers = (Array.isArray(req.body?.tiers) ? req.body.tiers : []).map((t) => ({ a: Math.floor(Number(t.a)), p: Math.round(Number(t.p) * 100) / 100 }))
+    .filter((t) => t.a >= 50 && t.a <= 10000 && t.p > 0).slice(0, 40);
+  await resellerDoc().set({ emails, tiers, at: Date.now(), by: req.user.email });
+  await auditAdmin(req, 'reseller-save', 'reseller');
+  res.json({ emails, tiers });
+}));
+
 app.post('/api/admin/stock-check', auth, wrap(async (req, res) => {
   requireAdmin(req);
   if (limited('adm:stock:' + req.user.uid, 10, 60000)) throw bad('Please wait a moment.', 429);
