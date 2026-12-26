@@ -932,6 +932,19 @@ async function review(ref, msg) {
   await ref.update({ status: 'pending', flags: FV.arrayUnion('paid-needs-review'), supplierError: String(msg).slice(0, 400) });
   return 'review';
 }
+// Orders sent by the server must appear in the admin's profit totals too (the doc id stops duplicates).
+async function recordAutoSale(ref, o) {
+  const existing = await db.collection('accounting').where('orderId', '==', ref.id).limit(1).get();
+  if (!existing.empty) return;
+  const costs = (await db.collection('config').doc('costs').get()).data()?.map || {};
+  const cost = (o.items || []).reduce((s, i) => s + (Number(costs[i.key || i.name]) || 0) * Number(i.qty || 0), 0);
+  await db.collection('accounting').doc(ref.id).set({
+    kind: 'sale', type: o.type, date: new Date(Date.now() + 7 * 3600e3).toISOString().slice(0, 10), ts: Date.now(),
+    revenue: Number(o.total) || Number(o.cents || 0) / 100, cost: Math.round(cost * 100) / 100,
+    desc: o.title || `${robuxOf(o)} Robux`, orderId: ref.id, undone: false,
+  });
+}
+
 async function deliver(ref, o) {
   const username = o.fields.roblox, amount = robuxOf(o);
   // Never send real Robux for a PayWay sandbox (fake money) payment.
@@ -955,6 +968,8 @@ async function deliver(ref, o) {
       delivery: `✅ Successful! ${amount.toLocaleString()} Robux will arrive at @${username} within 5–10 minutes. Thank you for shopping with Tinhmk Store! 🎀`,
     });
     await rewardOrder(ref).catch((e) => console.error('[reward] failed', ref.id, String(e?.message || e).slice(0, 160)));
+    await recordAutoSale(ref, o).catch((e) => console.error('[accounting] failed', ref.id, String(e?.message || e).slice(0, 160)));
+    stockCache.at = 0; // stock just changed: read it again before the next send
     return 'done';
   }
   if (r.status >= 400 && r.status < 500 && ![401, 403, 408, 409, 429].includes(r.status)) {
@@ -966,6 +981,7 @@ async function deliver(ref, o) {
     if (STOCK_RE.test(JSON.stringify(body))) return holdForStock(ref, o, `supplier ${r.status} ${JSON.stringify(body)}`);
     await creditBack(ref, o, `supplier ${r.status} ${JSON.stringify(body)}`); return 'refunded';
   }
+  if (r.status === 429 && o.stockSince) return holdForStock(ref, o, 'supplier is busy, will try again');
   return review(ref, `supplier ${r.status} ${JSON.stringify(body)}`);
 }
 
@@ -1643,7 +1659,15 @@ app.post('/api/admin/order/:id/confirm-paid', auth, wrap(async (req, res) => {
 }));
 
 // Paid orders waiting for stock: retry every 2 min; after STOCK_WAIT_HOURS refund to the customer's balance.
+let stockBusy = false, lowStockTold = false;
+const LOW_STOCK_ALERT = Number(E.LOW_STOCK_ALERT) || 1000;
 async function retryStock() {
+  if (stockBusy) return;
+  stockBusy = true;
+  try {
+  const level = await supplierStock().catch(() => null);
+  if (level !== null && level < LOW_STOCK_ALERT && !lowStockTold) lowStockTold = await tellAdmin(`📉 Supplier stock is low: ${level} Robux`);
+  if (level !== null && level >= LOW_STOCK_ALERT) lowStockTold = false;
   const snap = await db.collection('orders').where('stockWait', '==', true).limit(200).get();
   for (const d of snap.docs) {
     const x = d.data();
@@ -1653,19 +1677,34 @@ async function retryStock() {
       await creditBack(d.ref, x, 'stock did not return in time'); continue;
     }
     const inStock = await supplierStock().catch(() => null);
-    if (inStock !== null && inStock < robuxOf(x)) continue;
+    if (inStock !== null && inStock < robuxOf(x)) {
+      if (x.stockSeen !== inStock) await d.ref.update({ stockSeen: inStock }); // shown on the admin card
+      continue;
+    }
     const claimed = await db.runTransaction(async (t) => {
       const c = (await t.get(d.ref)).data();
       if (!c || c.status !== 'pending' || !c.stockWait) return false;
       t.update(d.ref, { status: 'processing', stockWait: false });
       return true;
     });
-    if (claimed) await deliver(d.ref, (await d.ref.get()).data()).catch((e) => console.error('[stock retry]', d.id, String(e?.message || e).slice(0, 160)));
+    if (claimed) {
+      const state = await deliver(d.ref, (await d.ref.get()).data()).catch((e) => console.error('[stock retry]', d.id, String(e?.message || e).slice(0, 160)));
+      if (state === 'done') await tellAdmin(`✅ Stock is back: sent ${robuxOf(x)} Robux to @${x.fields?.roblox || '?'}\nOrder: ${d.id}`);
+    }
   }
+  } finally { stockBusy = false; }
 }
-setInterval(() => retryStock().catch((e) => console.error('[stock retry]', String(e?.message || e).slice(0, 180))), 2 * 60 * 1000).unref();
+setInterval(() => retryStock().catch((e) => console.error('[stock retry]', String(e?.message || e).slice(0, 180))), 60 * 1000).unref();
 
 // ---------- manual sending while waiting for stock ----------
+app.post('/api/admin/stock-check', auth, wrap(async (req, res) => {
+  requireAdmin(req);
+  if (limited('adm:stock:' + req.user.uid, 10, 60000)) throw bad('Please wait a moment.', 429);
+  stockCache.at = 0;
+  await retryStock();
+  res.json({ stock: await supplierStock().catch(() => null) });
+}));
+
 app.get('/api/admin/stock-orders', auth, wrap(async (req, res) => {
   requireAdmin(req);
   const col = db.collection('orders');
