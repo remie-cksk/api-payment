@@ -130,14 +130,14 @@ function normalizePricePairs(rows, fallback) {
   return pairs.length ? pairs : fallback.map((r) => [Number(r[0]), Number(r[1])]);
 }
 
-// Lowest price a customer can legitimately pay (best tier rate - active sale - promo OR max points discount).
+// Lowest price a customer can legitimately pay (best tier rate - active sale - promo). Points are subtracted in parseOrder.
 async function minCents(robux, promo) {
   const c = await pricesCfg();
   const tiers = normalizePricePairs(c.tiers, DEFAULT_TIERS);
   const sale = c.sale && c.sale.pct > 0 && new Date(c.sale.until) > new Date() ? Number(c.sale.pct) : 0;
   let rate = Math.min(...tiers.map(([a, p]) => p / a)) * (1 - sale / 100);
   if (!Number.isFinite(rate) || rate <= 0) rate = MIN_RATE;
-  let disc = Number(E.PTS_MAX_DISCOUNT || 0.3); // points discount cap (match your site's points cap)
+  let disc = 0;
   if (promo) {
     const s = await db.collection('promos').doc(promo).get(), x = s.exists && s.data();
     if (!x || Date.now() > Date.parse(x.end + 'T23:59:59+07:00') || x.used >= x.limit) throw bad('Promo code is invalid or used up');
@@ -145,6 +145,47 @@ async function minCents(robux, promo) {
   }
   return Math.floor(robux * rate * (1 - disc) * 100) - 1;
 }
+
+// ---------- paying with points ----------
+const ptsLimit = (robux) => (robux <= 500 ? 200 : 500); // most points one order may use
+async function pointsDiscount(pts, robux, user) {
+  if (!user || user.guest) throw bad('Please sign in to use points');
+  const sh = (await db.collection('config').doc('shop').get()).data() || {};
+  const step = Number(sh.ptsStep) || 100, value = Number(sh.ptsValue) || 0.10;
+  if (!Number.isInteger(pts) || pts < 0 || pts % step) throw bad('Invalid points amount');
+  if (pts > ptsLimit(robux)) throw bad(`You can use up to ${ptsLimit(robux)} points on this order`);
+  const cap = Number(sh.ptsCap) > 0 && Number(sh.ptsCap) <= 100 ? Number(sh.ptsCap) : 50;
+  return { cents: Math.round((pts / step) * value * 100), cap: cap / 100 };
+}
+// Points already promised to other unpaid orders cannot be spent twice.
+async function checkPointsBalance(pts, uid, sig) {
+  const u = await db.collection('users').doc(uid).get();
+  const open = await db.collection('orders').where('uid', '==', uid).where('status', '==', 'awaiting_payment').get();
+  const held = open.docs.map((d) => d.data())
+    .filter((o) => o.sig !== sig && Number(o.payment?.expiresAt || 0) > Date.now())
+    .reduce((n, o) => n + Number(o.ptsUsed || 0), 0);
+  if (pts > Number(u.data()?.points || 0) - held) throw bad('Not enough points (some may be held by another unpaid order)');
+}
+// Take the points once, when the order is paid.
+async function takePoints(ref) {
+  await db.runTransaction(async (t) => {
+    const o = (await t.get(ref)).data();
+    if (!o?.ptsUsed || o.ptsTaken || o.credited) return;
+    t.update(ref, { ptsTaken: true });
+    t.set(db.collection('users').doc(o.uid), { points: FV.increment(-o.ptsUsed) }, { merge: true });
+  });
+}
+// Count a promo code use once, when the order is paid (the browser may be closed by then).
+async function countPromo(ref) {
+  await db.runTransaction(async (t) => {
+    const o = (await t.get(ref)).data();
+    if (!o?.promo || o.promoCounted) return;
+    const pref = db.collection('promos').doc(o.promo), promo = await t.get(pref);
+    t.update(ref, { promoCounted: true });
+    if (promo.exists) t.update(pref, { used: FV.increment(1) });
+  });
+}
+const orderSig = (p) => JSON.stringify([p.items.map((i) => [i.key, i.qty]), String(p.roblox).toLowerCase(), p.cents, ...(p.pts ? [p.pts] : [])]);
 
 // Roblox receiving limits. The customer's own answer only WARNS (they may continue). A limit that the
 // supplier has actually rejected is remembered for 30 days and BLOCKS, whatever the customer picks.
@@ -220,12 +261,22 @@ async function parseOrder(b, user) {
   if (special) { // the server sets the price: no promo or points on top
     return { roblox, items, robux, cents: await resellerCents(items, special), title: String('Robux ' + robux + ' (reseller)'), promo: '' };
   }
-  if (!Number.isFinite(cents) || cents <= 0 || cents < await minCents(robux, promo)) throw bad('Price mismatch');
-  return { roblox, items, robux, cents, title: String(b.title || 'Robux ' + robux).slice(0, 80), promo };
+  const pts = Number(b.ptsUsed || 0);
+  if (pts && promo) throw bad('Points cannot be combined with a promo code');
+  let min = await minCents(robux, promo), ptsCents = 0;
+  if (pts) {
+    const d = await pointsDiscount(pts, robux, user);
+    ptsCents = d.cents;
+    if (ptsCents > Math.floor((cents + ptsCents) * d.cap)) throw bad('Too many points for this order');
+    min -= ptsCents;
+  }
+  if (!Number.isFinite(cents) || cents <= 0 || cents < min) throw bad('Price mismatch');
+  return { roblox, items, robux, cents, title: String(b.title || 'Robux ' + robux).slice(0, 80), promo, pts, ptsCents };
 }
 const orderDoc = (u, p, status, extra) => ({
   uid: u.uid, userEmail: u.email || '', userName: u.name || (u.email ? u.email.split('@')[0] : 'Guest'), guest: !!u.guest, type: 'robux', title: p.title, items: p.items,
   total: p.cents / 100, cents: p.cents, fields: { roblox: p.roblox, contact: '', link: '' }, promo: p.promo,
+  ...(p.pts ? { ptsUsed: p.pts, ptsValue: p.ptsCents / 100 } : {}),
   payment: { ref: '', bank: '', note: '', hasImage: false }, auto: true, status, date: new Date().toISOString(), delivery: '', ...extra,
 });
 function makeKhqr(cents, bill) {
@@ -914,9 +965,11 @@ async function creditBack(ref, o, why) {
     const s = await t.get(ref);
     if (s.data().credited) return;
     refunded = true;
+    const x = s.data();
     const bref = db.collection('balances').doc(o.uid), b = await t.get(bref);
     t.set(bref, { cents: (b.exists ? b.data().cents || 0 : 0) + o.cents, updatedAt: new Date().toISOString() }, { merge: true });
     t.set(db.collection('balanceTx').doc(), { uid: o.uid, cents: o.cents, kind: 'refund', orderId: ref.id, at: new Date().toISOString() });
+    if (x.ptsTaken) t.set(db.collection('users').doc(o.uid), { points: FV.increment(x.ptsUsed) }, { merge: true });
     t.update(ref, {
       status: 'rejected', credited: true, supplierError: String(why).slice(0, 300),
       delivery: o.guest
@@ -977,6 +1030,8 @@ async function recordAutoSale(ref, o) {
 
 async function deliver(ref, o) {
   const username = o.fields.roblox, amount = robuxOf(o);
+  await countPromo(ref).catch((e) => console.error('[promo] not counted', ref.id, String(e?.message || e).slice(0, 160)));
+  await takePoints(ref).catch((e) => console.error('[points] not taken', ref.id, String(e?.message || e).slice(0, 160)));
   // Never send real Robux for a PayWay sandbox (fake money) payment.
   if (o.payment?.provider === 'payway' && PAYWAY_ENV !== 'production') return review(ref, 'PayWay sandbox payment: not sent');
   // Only a live Baray key means real money arrived. Never send real Robux for a test payment.
@@ -1036,12 +1091,13 @@ app.post('/api/pay/create', auth, wrap(async (req, res) => {
   const p = await parseOrder(req.body, req.user), uid = req.user.uid;
   await checkRobloxLimit(req.body, p);
   if (req.guest && p.robux > GUEST_MAX_ROBUX) throw bad(`Guests can buy up to ${GUEST_MAX_ROBUX.toLocaleString()} Robux per order. Please sign in for more.`);
-  const sig = JSON.stringify([p.items.map((i) => [i.key, i.qty]), String(p.roblox).toLowerCase(), p.cents]);
+  const sig = orderSig(p);
   // Two taps or two tabs at once must not create two payments for the same order.
-  const lock = uid + sig;
+  const lock = p.pts ? uid + 'pts' : uid + sig; // one points order at a time
   if (creatingOrders.has(lock)) throw bad('Your payment is already opening. Please wait a moment.', 429);
   creatingOrders.add(lock);
   res.once('close', () => creatingOrders.delete(lock));
+  if (p.pts) await checkPointsBalance(p.pts, uid, sig);
   if (PAYMENT_PROVIDER === 'payway') {
     const existingPaywayOrder = await findReusablePaywayOrder(uid, sig);
     if (existingPaywayOrder) {
@@ -1249,6 +1305,7 @@ app.post('/api/pay/balance', auth, member, wrap(async (req, res) => {
   if (creatingOrders.has(lock)) throw bad('Your order is already processing. Please wait a moment.', 429);
   creatingOrders.add(lock);
   res.once('close', () => creatingOrders.delete(lock));
+  if (p.pts) await checkPointsBalance(p.pts, req.user.uid, orderSig(p));
   const bref = db.collection('balances').doc(req.user.uid), ref = db.collection('orders').doc();
   await db.runTransaction(async (t) => {
     const b = await t.get(bref), have = b.exists ? b.data().cents || 0 : 0;
@@ -2394,7 +2451,7 @@ app.post('/api/points/daily', auth, member, wrap(async (req, res) => {
 
 app.post('/api/points/referral', auth, member, wrap(async (req, res) => {
   const uid = req.user.uid, inviter = String(req.body.inviter || '');
-  if (!inviter || inviter === uid || inviter.length > 128) throw bad('Invalid invite');
+  if (!inviter || inviter === uid || inviter.length > 128 || inviter.includes('/')) throw bad('Invalid invite');
   if (limited('ref:' + req.ip, 5, 24 * 3600e3)) throw bad('Too many sign-ups from this network today', 429);
   const created = new Date((await admin.auth().getUser(uid)).metadata.creationTime).getTime();
   if (Date.now() - created > 10 * 60 * 1000) throw bad('Invite bonus is only for brand-new accounts');
