@@ -335,6 +335,9 @@ class FoxClient {
     else { body.game_code = gameCode; body.item_code = itemCode; }
     return this._post('/orders', body, { signed: true });
   }
+  orderStatus(id) {
+    return this._get(`/orders/${encodeURIComponent(id)}`, { signed: true });
+  }
 }
 // Trimmed: a stray space or line break pasted into Render is cut from HTTP headers but NOT from the encrypted body.
 const clean = (v) => String(v || '').trim();
@@ -352,7 +355,59 @@ module.exports = ({ app, db, auth, member, wrap, bad, tellAdmin, limited, baray,
     const ok = await tellAdmin(`New ${p ? p.name : o.region || 'Game'} order\nOrder: ${ref.id}\n${o.pack}\nPlayer ID: ${o.playerId}${o.zoneId ? ` (${o.zoneId})` : ''}\nPaid: $${(o.cents / 100).toFixed(2)}\nUser: ${o.guest ? 'Guest (no account)' : o.email || '-'}\nDelivery: ${o.supplier || 'send by hand'}`);
     if (ok) await ref.update({ notified: true });
   };
-  // Sends one order to Fox Store, once only. Never retried or refunded automatically.
+  // Fox status text -> 'done', 'failed' or 'pending'. Anything unrecognised stays pending: never refund on a guess.
+  const foxState = (s) => {
+    const v = String(s || '').trim().toLowerCase();
+    if (/^(completed?|success(ful)?|succeeded|delivered|done)$/.test(v)) return 'done';
+    if (/^(failed|failure|refunded|cancell?ed|rejected)$/.test(v)) return 'failed';
+    return 'pending';
+  };
+  // Gives the money back once, when Fox definitely did not deliver. Guests have no balance: marked for a manual refund.
+  const refund = (ref, reason) => db.runTransaction(async (t) => {
+    const x = await t.get(ref);
+    if (!x.exists) return '';
+    const o = x.data();
+    if (o.refunded || !['processing', 'sent_to_supplier', 'check'].includes(o.status)) return '';
+    const at = new Date().toISOString();
+    if (o.guest) {
+      t.update(ref, { status: 'failed', endedAt: at, supplier: `FAILED (${reason}): guest buyer, refund or send by hand` });
+      return 'failed';
+    }
+    const bref = db.collection('balances').doc(o.uid), bal = await t.get(bref);
+    const have = bal.exists ? Number(bal.data().cents) || 0 : 0;
+    t.set(bref, { cents: have + o.cents, updatedAt: at }, { merge: true });
+    t.set(db.collection('balanceTx').doc(), { uid: o.uid, cents: o.cents, kind: 'refund', orderId: ref.id, at });
+    t.update(ref, { status: 'refunded', refunded: true, endedAt: at, supplier: `FAILED (${reason}): refunded to balance automatically, do NOT send` });
+    return 'refunded';
+  });
+  // Asks Fox how a sent order is going (at most once every 8 seconds per order).
+  const asked = new Map();
+  const refresh = async (ref) => {
+    if (!foxConfigured() || Date.now() - (asked.get(ref.id) || 0) < 8000) return;
+    if (asked.size > 2000) asked.clear();
+    asked.set(ref.id, Date.now());
+    const snap = await ref.get();
+    const o = snap.exists ? snap.data() : null;
+    if (!o || o.status !== 'sent_to_supplier' || !o.supplierOrderId) return;
+    const r = await foxClient().orderStatus(o.supplierOrderId);
+    const state = foxState(r && r.status);
+    if (state === 'done') {
+      await db.runTransaction(async (t) => {
+        const x = await t.get(ref);
+        if (x.exists && x.data().status === 'sent_to_supplier') t.update(ref, { status: 'done', endedAt: new Date().toISOString() });
+      });
+    } else if (state === 'failed') {
+      const result = await refund(ref, `Fox order ${o.supplierOrderId} ${r.status}`);
+      if (result) await tellAdmin(`Game order FAILED at Fox\nOrder: ${ref.id}\n${o.pack}\nPlayer ID: ${o.playerId}${o.zoneId ? ` (${o.zoneId})` : ''}\n${result === 'refunded' ? 'Money returned to the customer balance. Do not send.' : 'Guest buyer: refund or send by hand.'}`);
+    }
+  };
+  const sweepSent = async () => {
+    if (!foxConfigured()) return;
+    const s = await db.collection('mlorders').where('status', '==', 'sent_to_supplier').limit(100).get();
+    for (const d of s.docs) await refresh(d.ref).catch((e) => console.warn('[mlbb] status check failed:', d.id, e.message));
+  };
+  setInterval(() => sweepSent().catch((e) => console.warn('[mlbb] status sweep:', e.message)), 60e3).unref();
+  // Sends one order to Fox Store, once only. Never retried automatically.
   const send = async (ref) => {
     const snap = await ref.get();
     if (!snap.exists) return;
@@ -364,9 +419,13 @@ module.exports = ({ app, db, auth, member, wrap, bad, tellAdmin, limited, baray,
     try {
       const r = await foxClient().order({ gameCode: code[0], itemCode: code[1], reference: foxRef, player_id: o.playerId, ...(o.zoneId ? { server_id: o.zoneId } : {}) });
       await ref.update({ status: 'sent_to_supplier', supplierOrderId: String(r.id), supplier: `Fox order ${r.id} (${r.status}): do NOT send again` });
+      if (foxState(r.status) === 'failed') await refund(ref, `Fox order ${r.id} ${r.status}`);
+      else if (foxState(r.status) === 'done') await ref.update({ status: 'done' });
     } catch (e) {
       console.error('[mlbb] Fox order failed:', ref.id, e.message, JSON.stringify(e.detail || null));
-      await ref.update({ status: 'check', supplier: `FAILED or unknown (${e.message}): check Fox Store history before sending by hand` });
+      // These replies mean Fox refused the order, so nothing was created: refund. Anything else is unknown: a person checks.
+      if ([400, 401, 403, 404, 422, 429].includes(e.status)) await refund(ref, e.message);
+      else await ref.update({ status: 'check', supplier: `FAILED or unknown (${e.message}): check Fox Store history before sending by hand` });
     }
   };
   // Runs after an order is paid (balance or confirmed KHQR): send to Fox Store, then alert the owner.
@@ -447,10 +506,11 @@ module.exports = ({ app, db, auth, member, wrap, bad, tellAdmin, limited, baray,
       if (have < cents) throw bad('Not enough balance. Please top up first.');
       t.set(bref, { cents: have - cents, updatedAt: at }, { merge: true });
       t.set(db.collection('balanceTx').doc(), { uid, cents: -cents, kind: 'spend', orderId: ref.id, at });
-      t.set(ref, { uid, email: req.user.email || '', region, pack: name, cents, playerId: pid, zoneId: zid, method: 'balance', status: 'processing', notified: false, at });
+      t.set(ref, { uid, email: req.user.email || '', region, pack: name, cents, playerId: pid, zoneId: zid, method: 'balance', status: 'processing', notified: false, at, viewToken: crypto.randomBytes(12).toString('hex') });
       return true;
     });
-    res.json({ orderId: ref.id, status: 'processing' });
+    const saved = await ref.get();
+    res.json({ orderId: ref.id, status: 'processing', viewToken: saved.data().viewToken || '' });
     if (fresh) deliver(ref);
   }));
 
@@ -614,7 +674,13 @@ module.exports = ({ app, db, auth, member, wrap, bad, tellAdmin, limited, baray,
     const now = Date.now(), verify = now - (mlChecked.get(ref.id) || 0) >= 2500;
     if (verify) mlChecked.set(ref.id, now);
     const r = await checkMlOrder(ref, o, verify);
+    if (r.status === 'sent_to_supplier') {
+      await refresh(ref).catch((e) => console.warn('[mlbb] status check failed:', ref.id, e.message));
+      const now2 = await ref.get();
+      if (now2.exists) r.status = now2.data().status;
+    }
     res.json({ orderId: ref.id, state: r.state, status: r.status, pack: o.pack, playerId: o.playerId, cents: o.cents,
+      zoneId: o.zoneId || '', method: o.method, at: o.at, guest: !!o.guest,
       checkoutUrl: r.state === 'waiting' && o.payment && o.payment.expiresAt > now ? o.payment.checkoutUrl : '' });
   }));
   // Background: expires unpaid KHQR top-ups after their window and recovers payments whose webhook was missed.
