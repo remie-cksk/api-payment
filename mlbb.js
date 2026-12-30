@@ -317,13 +317,11 @@ class FoxClient {
   async _post(path, body = {}, { signed = false } = {}) {
     const headers = { 'X-Uid': String(this.uid), 'Content-Type': 'application/json' };
     let payload;
-    if (signed) {
-      headers['X-Api-Key'] = this.apiKey; // lookups send this and work; Fox may need it to read the body
-      payload = _foxEnc(this._key, this.apiKey, this._sign('POST', path, body));
-    } else {
-      headers['X-Api-Key'] = this.apiKey;
-      payload = _foxEnc(this._key, this.apiKey, body);
-    }
+    headers['X-Api-Key'] = this.apiKey;
+    // Orders (signed) must be sent as plain signed JSON: Fox answers "Invalid encrypted request body" when they are
+    // encrypted, although its sample client does that (tested 30 Dec 2026). Lookups stay encrypted.
+    if (signed) payload = this._sign('POST', path, body);
+    else payload = _foxEnc(this._key, this.apiKey, body);
     const res = await fetch(`${this._base}${path}`, { method: 'POST', headers, body: JSON.stringify(payload) });
     if (!res.ok) throw await this._error(res);
     return _foxDec(this._key, await res.json());
