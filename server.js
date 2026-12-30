@@ -2609,6 +2609,7 @@ app.get('/health/services', (_, res) => {
     },
   });
 });
+require('./mlbb')({ app, db, auth, member, wrap, bad, tellAdmin, limited });
 const emailStatusAtStart = emailConfigStatus();
 const bakongStatusAtStart = bakongConfigStatus();
 const paywayStatusAtStart = paywayConfigStatus();
