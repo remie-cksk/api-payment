@@ -1,6 +1,7 @@
 // Mobile Legends (KH / PH / Indonesia) and Free Fire (KH/SG) top-ups.
-// Paid from the customer's account balance. Delivered automatically through Fox Store when
-// FOX_AUTO_SEND=1 and the package is listed in CODES; anything else is sent by hand (Telegram alert).
+// Paid from the customer's account balance or by KHQR (Baray hosted checkout). Delivered automatically
+// through Fox Store when FOX_AUTO_SEND=1 and the package is listed in CODES; anything else is sent by hand.
+const crypto = require('node:crypto');
 // Prices are in US cents (150 = $1.50). A price of 0 shows "Price soon" and cannot be bought.
 //
 // PRICING RULE (owner's spreadsheet):
@@ -40,9 +41,9 @@ const FF = [
 ];
 
 const PRODUCTS = {
-  kh: { name: 'Mobile Legends KH', zone: true, packs: KH },
-  ph: { name: 'Mobile Legends PH', zone: true, packs: PH },
-  id: { name: 'Mobile Legends Indonesia', zone: true, packs: ID },
+  kh: { name: 'MLBB KH', zone: true, packs: KH },
+  ph: { name: 'MLBB PH', zone: true, packs: PH },
+  id: { name: 'MLBB ID', zone: true, packs: ID },
   ff: { name: 'Free Fire KH/SG', zone: false, packs: FF },
 };
 
@@ -254,21 +255,98 @@ const CODES = {
   'ff|Level Up Package - Level 30': ['free-fire-kh-instant', 'free-fire-kh-instant_level_up_package_level_30'],
 };
 
+// ---------- Fox Store Reseller API client (inlined so the server never depends on a separate .mjs file) ----------
+// Same protocol as reseller_client.mjs: AES-256-GCM request/response body, HMAC-SHA256 request signature.
 const E = process.env;
-const foxReady = () => E.FOX_AUTO_SEND === '1' && E.FOX_UID && E.FOX_API_KEY && E.FOX_API_SECRET;
-async function foxClient() {
-  const { ResellerClient } = await import('./reseller_client.mjs');
-  return new ResellerClient({ uid: E.FOX_UID, apiKey: E.FOX_API_KEY, apiSecret: E.FOX_API_SECRET });
+const FOX_BASE = 'https://api.topupfoxbot.com/v1';
+const foxConfigured = () => !!(E.FOX_UID && E.FOX_API_KEY && E.FOX_API_SECRET);
+const foxReady = () => E.FOX_AUTO_SEND === '1' && foxConfigured();
+const _foxAesKey = (apiSecret) => crypto.createHash('sha256').update(`fox-transport-v1:${apiSecret}`).digest();
+function _foxEnc(key, apiKey, obj) {
+  const nonce = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, nonce);
+  const ciphertext = Buffer.concat([cipher.update(Buffer.from(JSON.stringify(obj))), cipher.final()]);
+  const data = Buffer.concat([nonce, ciphertext, cipher.getAuthTag()]).toString('base64url');
+  return { _enc: 1, token: apiKey, data };
 }
+function _foxDec(key, obj) {
+  if (!obj || obj._enc !== 1) return obj;
+  const buf = Buffer.from(obj.data, 'base64url');
+  const nonce = buf.subarray(0, 12), tag = buf.subarray(buf.length - 16), ciphertext = buf.subarray(12, buf.length - 16);
+  const decipher = crypto.createDecipheriv('aes-256-gcm', key, nonce);
+  decipher.setAuthTag(tag);
+  return JSON.parse(Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString());
+}
+class FoxClient {
+  constructor({ uid, apiKey, apiSecret }) {
+    this.uid = uid; this.apiKey = apiKey; this.apiSecret = apiSecret;
+    this._base = FOX_BASE;
+    this._basePath = new URL(this._base).pathname.replace(/\/+$/, '');
+    this._key = _foxAesKey(apiSecret);
+  }
+  _sign(method, path, business) {
+    const sorted = Object.fromEntries(Object.entries(business).sort());
+    const bodyStr = method === 'GET' ? '' : JSON.stringify(sorted);
+    const bodyHash = crypto.createHash('sha256').update(bodyStr).digest('hex');
+    const reqTime = String(Date.now()), nonce = crypto.randomUUID();
+    const msg = [method, this._basePath + path, bodyHash, reqTime, nonce, this.apiKey].join('\n');
+    const signature = crypto.createHmac('sha256', this.apiSecret).update(msg).digest('hex');
+    return { ...business, req_time: reqTime, nonce, hash: bodyHash, token: this.apiKey, signature };
+  }
+  async _get(path, { signed = false } = {}) {
+    const headers = { 'X-Uid': String(this.uid) };
+    let url = `${this._base}${path}`;
+    if (signed) {
+      const p = this._sign('GET', path, {});
+      url += '?' + new URLSearchParams({ req_time: p.req_time, nonce: p.nonce, hash: p.hash, token: p.token, signature: p.signature });
+    } else {
+      headers['X-Api-Key'] = this.apiKey;
+    }
+    const res = await fetch(url, { headers });
+    if (!res.ok) {
+      const detail = await res.json().catch(() => null);
+      throw Object.assign(new Error(`HTTP ${res.status}`), { status: res.status, detail });
+    }
+    return _foxDec(this._key, await res.json());
+  }
+  async _post(path, body = {}, { signed = false } = {}) {
+    const headers = { 'X-Uid': String(this.uid), 'Content-Type': 'application/json' };
+    let payload;
+    if (signed) {
+      payload = _foxEnc(this._key, this.apiKey, this._sign('POST', path, body));
+    } else {
+      headers['X-Api-Key'] = this.apiKey;
+      payload = _foxEnc(this._key, this.apiKey, body);
+    }
+    const res = await fetch(`${this._base}${path}`, { method: 'POST', headers, body: JSON.stringify(payload) });
+    if (!res.ok) {
+      const detail = await res.json().catch(() => null);
+      throw Object.assign(new Error(`HTTP ${res.status}`), { status: res.status, detail });
+    }
+    return _foxDec(this._key, await res.json());
+  }
+  lookup(gameCode, inputValues) {
+    return this._post(`/games/${gameCode}/lookup`, { input_values: inputValues });
+  }
+  order({ gameCode, itemCode, gameItemId, reference, ...inputValues } = {}) {
+    const body = { ...inputValues, reference: reference ?? crypto.randomUUID() };
+    if (gameItemId != null) body.game_item_id = gameItemId;
+    else { body.game_code = gameCode; body.item_code = itemCode; }
+    return this._post('/orders', body, { signed: true });
+  }
+}
+const foxClient = () => new FoxClient({ uid: E.FOX_UID, apiKey: E.FOX_API_KEY, apiSecret: E.FOX_API_SECRET });
 
-module.exports = ({ app, db, auth, member, wrap, bad, tellAdmin, limited }) => {
+module.exports = ({ app, db, auth, member, wrap, bad, tellAdmin, limited, baray, guard, markPaid, ipHash }) => {
   const notify = async (ref) => {
     const snap = await ref.get();
     if (!snap.exists) return;
     const o = snap.data();
     if (o.notified) return;
+    // Only paid orders alert the owner; unpaid / expired KHQR checkouts are handled by the QR sweep.
+    if (o.status === 'awaiting_payment' || o.status === 'expired') return;
     const p = PRODUCTS[o.region];
-    const ok = await tellAdmin(`New ${p ? p.name : o.region || 'Game'} order\nOrder: ${ref.id}\n${o.pack}\nPlayer ID: ${o.playerId}${o.zoneId ? ` (${o.zoneId})` : ''}\nPaid: $${(o.cents / 100).toFixed(2)}\nUser: ${o.email || '-'}\nDelivery: ${o.supplier || 'send by hand'}`);
+    const ok = await tellAdmin(`New ${p ? p.name : o.region || 'Game'} order\nOrder: ${ref.id}\n${o.pack}\nPlayer ID: ${o.playerId}${o.zoneId ? ` (${o.zoneId})` : ''}\nPaid: $${(o.cents / 100).toFixed(2)}\nUser: ${o.guest ? 'Guest (no account)' : o.email || '-'}\nDelivery: ${o.supplier || 'send by hand'}`);
     if (ok) await ref.update({ notified: true });
   };
   // Sends one order to Fox Store, once only. Never retried or refunded automatically.
@@ -279,22 +357,63 @@ module.exports = ({ app, db, auth, member, wrap, bad, tellAdmin, limited }) => {
     if (!code || !foxReady()) return;
     await ref.update({ supplier: 'sending automatically: check Fox Store before sending by hand' });
     try {
-      const api = await foxClient();
-      const r = await api.order({ gameCode: code[0], itemCode: code[1], reference: ref.id, player_id: o.playerId, ...(o.zoneId ? { server_id: o.zoneId } : {}) });
+      const r = await foxClient().order({ gameCode: code[0], itemCode: code[1], reference: ref.id, player_id: o.playerId, ...(o.zoneId ? { server_id: o.zoneId } : {}) });
       await ref.update({ status: 'sent_to_supplier', supplierOrderId: String(r.id), supplier: `Fox order ${r.id} (${r.status}): do NOT send again` });
     } catch (e) {
       console.error('[mlbb] Fox order failed:', ref.id, e.message, JSON.stringify(e.detail || null));
       await ref.update({ status: 'check', supplier: `FAILED or unknown (${e.message}): check Fox Store history before sending by hand` });
     }
   };
+  // Runs after an order is paid (balance or confirmed KHQR): send to Fox Store, then alert the owner.
+  const deliver = (ref) => (async () => {
+    try { await send(ref); } catch (e) { console.error('[mlbb] delivery step failed:', ref.id, e.message); }
+    try { await notify(ref); } catch (e) { console.error('[mlbb] notify failed:', ref.id, e.message); }
+  })();
   const retryAlerts = () => db.collection('mlorders').where('notified', '==', false).limit(10).get()
     .then(async (s) => { for (const d of s.docs) await notify(d.ref).catch((e) => console.warn('[mlbb] alert retry failed:', d.id, e.message)); })
     .catch((e) => console.warn('[mlbb] alert retry failed:', e.message));
   setInterval(retryAlerts, 300e3).unref();
 
   app.get('/api/ml/products', (req, res) => res.json(PRODUCTS));
-  app.post('/api/ml/order', auth, member, wrap(async (req, res) => {
-    const { region, pack, playerId, zoneId, reqId, cents: shown } = req.body || {};
+  // Checks a Mobile Legends account (Player ID + Zone ID) at Fox Store and returns its in-game name.
+  // Public (works before sign-in); never places an order. Free Fire has a Player ID only.
+  const LOOKUP_GAME = { kh: 'mlbb', ph: 'mlbb_exclusive', id: 'mlbb_id', ff: 'free-fire-kh-instant' };
+  const found = new Map(); // verified accounts, 10 minutes
+  const findAccount = async (region, pid, zid) => {
+    const key = `${region}|${pid}|${zid}`, hit = found.get(key);
+    if (hit && Date.now() - hit.at < 600e3) return { ok: true, name: hit.name };
+    if (!foxConfigured()) return { ok: false, error: 'lookup_unavailable' };
+    try {
+      const r = await foxClient().lookup(LOOKUP_GAME[region], { player_id: pid, ...(zid ? { server_id: zid } : {}) });
+      const name = r && r.valid === true && typeof r.name === 'string' ? r.name.trim().slice(0, 40) : '';
+      if (!name) return { ok: false, error: 'not_found' };
+      if (found.size > 2000) found.clear();
+      found.set(key, { at: Date.now(), name });
+      return { ok: true, name };
+    } catch (e) {
+      console.error('[mlbb] lookup failed:', region, e.message, JSON.stringify(e.detail || null));
+      return { ok: false, error: 'lookup_unavailable' };
+    }
+  };
+  // No verified account, no payment.
+  const requireAccount = async ({ region, pid, zid }) => {
+    const r = await findAccount(region, pid, zid);
+    if (r.ok) return r.name;
+    if (r.error === 'not_found') throw bad('Account not found. Check your game ID.');
+    throw bad('Could not check your game ID right now. Please try again.', 503);
+  };
+  app.post('/api/ml/lookup', wrap(async (req, res) => {
+    const { region, playerId, zoneId } = req.body || {};
+    if (typeof region !== 'string' || !Object.hasOwn(LOOKUP_GAME, region)) return res.json({ ok: false, error: 'lookup_not_supported' });
+    const pid = typeof playerId === 'string' ? playerId.trim() : '';
+    const zid = PRODUCTS[region].zone && typeof zoneId === 'string' ? zoneId.trim() : '';
+    if (!/^\d{5,12}$/.test(pid) || (PRODUCTS[region].zone && !/^\d{3,6}$/.test(zid))) throw bad('Check your game ID');
+    if (limited('mllook:' + (req.ip || 'x'), 240, 3600e3)) throw bad('Too many checks. Please wait a moment.', 429);
+    res.json(await findAccount(region, pid, zid));
+  }));
+  // Shared checks for balance and KHQR orders: package exists and is priced, price matches, IDs and request id are valid.
+  const parseOrder = (body) => {
+    const { region, pack, playerId, zoneId, reqId, cents: shown } = body || {};
     const product = typeof region === 'string' && Object.hasOwn(PRODUCTS, region) ? PRODUCTS[region] : null;
     const item = product && typeof pack === 'string' ? product.packs.find((p) => p[1] === pack) : null;
     if (!item || !(Number.isInteger(item[2]) && item[2] > 0)) throw bad('This package is not available');
@@ -303,9 +422,17 @@ module.exports = ({ app, db, auth, member, wrap, bad, tellAdmin, limited }) => {
     const zid = typeof zoneId === 'string' ? zoneId.trim() : '';
     if (!/^\d{5,12}$/.test(pid) || (product.zone && !/^\d{3,6}$/.test(zid))) throw bad('Check your game ID');
     if (typeof reqId !== 'string' || !/^[a-z0-9-]{10,40}$/i.test(reqId)) throw bad('Please reopen the form and try again');
-    if (!E.TELEGRAM_BOT_TOKEN || !E.TELEGRAM_ADMIN_CHAT_ID) throw bad('Top-ups are temporarily closed', 503);
+    return { region, name: item[1], cents: item[2], pid, zid: product.zone ? zid : '', reqId };
+  };
+  const topupsOpen = () => !!(E.TELEGRAM_BOT_TOKEN && E.TELEGRAM_ADMIN_CHAT_ID);
+
+  // ---------- balance payment ----------
+  app.post('/api/ml/order', auth, member, wrap(async (req, res) => {
+    const { region, name, cents, pid, zid, reqId } = parseOrder(req.body);
+    if (!topupsOpen()) throw bad('Top-ups are temporarily closed', 503);
     if (limited('ml:' + req.user.uid, 10, 3600e3)) throw bad('Too many orders. Please try again later.', 429);
-    const [, name, cents] = item, uid = req.user.uid, at = new Date().toISOString();
+    await requireAccount({ region, pid, zid });
+    const uid = req.user.uid, at = new Date().toISOString();
     const ref = db.collection('mlorders').doc(uid + '_' + reqId); // same request can never charge twice
     const bref = db.collection('balances').doc(uid);
     const fresh = await db.runTransaction(async (t) => {
@@ -315,13 +442,193 @@ module.exports = ({ app, db, auth, member, wrap, bad, tellAdmin, limited }) => {
       if (have < cents) throw bad('Not enough balance. Please top up first.');
       t.set(bref, { cents: have - cents, updatedAt: at }, { merge: true });
       t.set(db.collection('balanceTx').doc(), { uid, cents: -cents, kind: 'spend', orderId: ref.id, at });
-      t.set(ref, { uid, email: req.user.email || '', region, pack: name, cents, playerId: pid, zoneId: product.zone ? zid : '', status: 'processing', notified: false, at });
+      t.set(ref, { uid, email: req.user.email || '', region, pack: name, cents, playerId: pid, zoneId: zid, method: 'balance', status: 'processing', notified: false, at });
       return true;
     });
     res.json({ orderId: ref.id, status: 'processing' });
-    if (fresh) (async () => {
-      try { await send(ref); } catch (e) { console.error('[mlbb] delivery step failed:', ref.id, e.message); }
-      try { await notify(ref); } catch (e) { console.error('[mlbb] notify failed:', ref.id, e.message); }
-    })();
+    if (fresh) deliver(ref);
   }));
+
+  // ---------- KHQR (Baray hosted checkout) ----------
+  // Lifecycle: awaiting_payment -> processing (paid, claimed once in a transaction) -> sent_to_supplier / check / ...
+  // Unpaid QR orders become 'expired'. Orders live in mlorders, id = uid_reqId (same as balance orders).
+  const mlChecked = new Map(); // order id -> last live Baray check (ms)
+  const barayOk = () => !!(baray && typeof baray.ready === 'function' && baray.ready() && typeof baray.create === 'function' && typeof baray.check === 'function');
+  const claimTx = (ref, intentId) => db.runTransaction(async (t) => {
+    const x = await t.get(ref);
+    if (!x.exists) return { claimed: false, status: 'missing' };
+    const c = x.data();
+    if (c.status !== 'awaiting_payment' && c.status !== 'expired') return { claimed: false, status: c.status };
+    if (!c.payment || c.payment.provider !== 'baray' || (intentId && c.payment.intentId !== intentId)) return { claimed: false, status: c.status };
+    const now = new Date().toISOString();
+    t.update(ref, { status: 'processing', paidAt: now, notified: false, 'payment.paid': true, 'payment.paidAt': now, 'payment.paymentStatus': 'PAID' });
+    return { claimed: true, status: 'processing', uid: c.uid, guest: c.guest, ipHash: c.ipHash };
+  });
+  const mlClaim = async (ref, intentId) => {
+    const c = await claimTx(ref, intentId);
+    if (c.claimed) { markPaid(c.uid, 'mlorder'); if (c.guest && c.ipHash) markPaid(c.ipHash, 'gorder'); }
+    return c;
+  };
+  // Reuses the live Baray intent, or asks Baray for a new one when the old link is dead. Never opens a second payment for a paid order.
+  async function liveMlPayment(ref, o) {
+    const old = o.payment || {};
+    const state = old.intentId ? await baray.check(old.intentId) : { available: false, notFound: true };
+    if (state.paid) return { paid: true, ...old };
+    if (!state.available && !state.notFound) return old; // status unknown: keep the current link
+    const k = await baray.create({ orderId: ref.id, cents: o.cents, back: '#ml=' + ref.id + '.' + o.viewToken });
+    if (k.intentId === old.intentId) return old;
+    const payment = { ...old, ...k };
+    await ref.update({ payment });
+    return payment;
+  }
+  // Verifies one top-up with Baray, claims a paid QR order once and starts delivery.
+  // state: 'waiting' (not paid yet), 'paid' (money received), 'expired' (window over and unpaid).
+  async function checkMlOrder(ref, o, verify = true) {
+    if (!o) return { state: 'expired', status: 'expired' };
+    if (o.status === 'expired') return { state: 'expired', status: 'expired' };
+    if (o.status !== 'awaiting_payment') return { state: 'paid', status: o.status };
+    const pay = o.payment;
+    if (!pay || pay.provider !== 'baray' || !pay.intentId || !verify || !barayOk()) return { state: 'waiting', status: o.status };
+    const chk = await baray.check(pay.intentId);
+    if (chk.paid) {
+      const c = await mlClaim(ref, pay.intentId);
+      if (c.claimed) deliver(ref);
+      if (c.status === 'missing' || c.status === 'expired') return { state: 'expired', status: c.status };
+      if (c.status === 'awaiting_payment') return { state: 'waiting', status: c.status };
+      return { state: 'paid', status: c.status };
+    }
+    if (pay.expiresAt && Date.now() > pay.expiresAt + 60000) {
+      const final = await db.runTransaction(async (t) => {
+        const x = await t.get(ref);
+        if (!x.exists) return 'missing';
+        const c = x.data();
+        if (c.status !== 'awaiting_payment') return c.status;
+        if (!c.payment || c.payment.intentId !== pay.intentId) return c.status; // a newer payment link was issued meanwhile
+        t.update(ref, { status: 'expired', endedAt: new Date().toISOString() });
+        return 'expired';
+      });
+      if (final === 'expired' || final === 'missing') return { state: 'expired', status: final };
+      if (final === 'awaiting_payment') return { state: 'waiting', status: final };
+      return { state: 'paid', status: final };
+    }
+    return { state: 'waiting', status: o.status };
+  }
+  // Starts (or reuses) a KHQR payment for a selected package. Members and guests; no balance is touched here.
+  app.post('/api/ml/order/qr', auth, wrap(async (req, res) => {
+    const { region, name, cents, pid, zid, reqId } = parseOrder(req.body);
+    if (!topupsOpen()) throw bad('Top-ups are temporarily closed', 503);
+    if (!barayOk()) throw bad('KHQR payment is not available right now. Please try again later.', 503);
+    if (limited('mlqr:' + req.user.uid, 20, 3600e3)) throw bad('Too many payment requests. Please try again later.', 429);
+    await requireAccount({ region, pid, zid });
+    guard(req, 'mlorder'); // same guest and unpaid-QR limits as Robux
+    const uid = req.user.uid, at = new Date().toISOString();
+    const ref = db.collection('mlorders').doc(uid + '_' + reqId);
+    // No 'notified' field yet: the alert/retry query only picks up paid orders (mlClaim sets notified:false).
+    const base = { uid, email: req.user.email || '', region, pack: name, cents, playerId: pid, zoneId: zid, method: 'qr', guest: !!req.guest, ipHash: ipHash(req) };
+    const got = await db.runTransaction(async (t) => {
+      const old = await t.get(ref);
+      if (old.exists) {
+        const c = old.data();
+        // The same request id can only ever mean the same order.
+        if (c.uid !== uid || c.region !== region || c.pack !== name || c.cents !== cents || c.playerId !== pid || (c.zoneId || '') !== zid) throw bad('Please reopen the form and try again');
+        if (c.status === 'expired') { // unpaid attempt ran out: revive this request with a fresh payment link
+          const o = { ...base, status: 'awaiting_payment', viewToken: crypto.randomBytes(12).toString('hex'), at };
+          t.set(ref, o);
+          return { exists: false, data: o };
+        }
+        return { exists: true, data: c };
+      }
+      const o = { ...base, status: 'awaiting_payment', viewToken: crypto.randomBytes(12).toString('hex'), at };
+      t.set(ref, o);
+      return { exists: false, data: o };
+    });
+    const o = got.data;
+    if (o.status !== 'awaiting_payment') {
+      // Already paid (also catches a balance order with the same request id): never open a second payment.
+      return res.json({ orderId: ref.id, paid: true, state: 'paid', status: o.status });
+    }
+    if (o.method !== 'qr') throw bad('Please reopen the form and try again');
+    const payment = await liveMlPayment(ref, o);
+    if (payment.paid) {
+      const c = await mlClaim(ref, payment.intentId);
+      if (c.claimed) deliver(ref);
+      const st = c.status === 'awaiting_payment' ? 'waiting' : 'paid';
+      return res.json({ orderId: ref.id, paid: st === 'paid', state: st, status: c.status });
+    }
+    res.json({ orderId: ref.id, state: 'waiting', status: 'awaiting_payment', checkoutUrl: payment.checkoutUrl, expiresAt: payment.expiresAt, viewToken: o.viewToken });
+  }));
+  // Client polling: tells the page when the QR payment is confirmed (checked with Baray, throttled per order).
+  app.get('/api/ml/order/status/:id', auth, wrap(async (req, res) => {
+    const ref = db.collection('mlorders').doc(String(req.params.id || ''));
+    const snap = await ref.get();
+    if (!snap.exists || snap.data().uid !== req.user.uid) throw bad('Not found', 404);
+    if (limited('mlst:' + req.user.uid, 600, 3600e3)) throw bad('Too many checks. Please wait a moment.', 429);
+    const o = snap.data();
+    let verify = true;
+    if (o.status === 'awaiting_payment' && o.payment && o.payment.provider === 'baray') {
+      const now = Date.now();
+      if (mlChecked.size > 2000) mlChecked.clear();
+      if (now - (mlChecked.get(ref.id) || 0) < 2500) verify = false; else mlChecked.set(ref.id, now);
+    }
+    const r = await checkMlOrder(ref, o, verify);
+    res.json({ orderId: ref.id, state: r.state, status: r.status });
+  }));
+  // Resume a pending KHQR order from the dashboard ("Pay now"): returns a live checkout link, or confirms it was paid.
+  app.post('/api/ml/order/resume/:id', auth, wrap(async (req, res) => {
+    const ref = db.collection('mlorders').doc(String(req.params.id || ''));
+    const snap = await ref.get();
+    if (!snap.exists || snap.data().uid !== req.user.uid) throw bad('Not found', 404);
+    if (limited('mlrs:' + req.user.uid, 30, 3600e3)) throw bad('Too many requests. Please try again later.', 429);
+    const o = snap.data();
+    if (o.status !== 'awaiting_payment') return res.json({ orderId: ref.id, paid: o.status !== 'expired', state: o.status === 'expired' ? 'expired' : 'paid', status: o.status });
+    if (o.method !== 'qr' || !o.payment || o.payment.provider !== 'baray') throw bad('This order is not a KHQR payment.', 400);
+    if (!barayOk()) throw bad('KHQR payment is not available right now. Please pay with balance.', 503);
+    const exp = Number(o.payment.expiresAt) || 0;
+    if (exp && Date.now() > exp + 60000) {
+      const r = await checkMlOrder(ref, o, true); // final check: a late payment is still honoured, otherwise it expires
+      if (r.state === 'paid') return res.json({ orderId: ref.id, paid: true, state: 'paid', status: r.status });
+      if (r.state === 'expired') return res.json({ orderId: ref.id, paid: false, state: 'expired', status: 'expired' });
+      throw bad('The payment is still being confirmed. Please check again in a moment.', 409);
+    }
+    const payment = await liveMlPayment(ref, o);
+    if (payment.paid) {
+      const c = await mlClaim(ref, payment.intentId);
+      if (c.claimed) deliver(ref);
+      const st = c.status === 'awaiting_payment' ? 'waiting' : 'paid';
+      return res.json({ orderId: ref.id, paid: st === 'paid', state: st, status: c.status });
+    }
+    res.json({ orderId: ref.id, paid: false, state: 'waiting', status: 'awaiting_payment', checkoutUrl: payment.checkoutUrl, expiresAt: payment.expiresAt });
+  }));
+  // Order page after paying. The secret token stands in for a login, so it works for guests in any browser.
+  app.get('/api/ml/order/track/:id', wrap(async (req, res) => {
+    if (limited('mltrack:' + req.ip, 90, 60000)) throw bad('Too many requests', 429);
+    const ref = db.collection('mlorders').doc(String(req.params.id || '').slice(0, 80));
+    const snap = await ref.get(), o = snap.exists ? snap.data() : null, k = Buffer.from(String(req.query.k || ''));
+    const t = Buffer.from(String((o && o.viewToken) || ''));
+    if (!t.length || k.length !== t.length || !crypto.timingSafeEqual(k, t)) throw bad('Order not found', 404);
+    const now = Date.now(), verify = now - (mlChecked.get(ref.id) || 0) >= 2500;
+    if (verify) mlChecked.set(ref.id, now);
+    const r = await checkMlOrder(ref, o, verify);
+    res.json({ orderId: ref.id, state: r.state, status: r.status, pack: o.pack, playerId: o.playerId, cents: o.cents,
+      checkoutUrl: r.state === 'waiting' && o.payment && o.payment.expiresAt > now ? o.payment.checkoutUrl : '' });
+  }));
+  // Background: expires unpaid KHQR top-ups after their window and recovers payments whose webhook was missed.
+  const sweepMlQr = async () => {
+    if (!barayOk()) return;
+    const snap = await db.collection('mlorders').where('status', '==', 'awaiting_payment').limit(50).get();
+    const now = Date.now();
+    for (const d of snap.docs) {
+      const o = d.data() || {};
+      const pay = o.payment;
+      if (!pay || pay.provider !== 'baray' || !pay.intentId) continue; // only QR orders can wait for payment
+      if (pay.expiresAt && now < pay.expiresAt + 60000) continue;      // window still open: the page + webhook check it
+      if (now - (mlChecked.get(d.id) || 0) < 30000) continue;
+      mlChecked.set(d.id, now);
+      try { await checkMlOrder(d.ref, o, true); } catch (e) { console.warn('[mlbb] QR sweep failed:', d.id, e.message); }
+    }
+  };
+  setInterval(() => sweepMlQr().catch((e) => console.warn('[mlbb] QR sweep:', e.message)), 120e3).unref();
+
+  // Used by the shared /api/baray/webhook route in server.js.
+  return { checkOrder: checkMlOrder };
 };
