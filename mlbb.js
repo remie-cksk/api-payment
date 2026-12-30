@@ -293,6 +293,14 @@ class FoxClient {
     const signature = crypto.createHmac('sha256', this.apiSecret).update(msg).digest('hex');
     return { ...business, req_time: reqTime, nonce, hash: bodyHash, token: this.apiKey, signature };
   }
+  // Fox encrypts error replies too: decrypt them so the real reason reaches the log and the order.
+  async _error(res) {
+    let detail = await res.json().catch(() => null);
+    try { detail = _foxDec(this._key, detail); } catch { /* keep the reply as received */ }
+    const said = detail && !detail._enc ? detail.message || detail.error || detail.detail || detail : '';
+    const reason = said ? (typeof said === 'string' ? said : JSON.stringify(said)).slice(0, 200) : '';
+    return Object.assign(new Error(`HTTP ${res.status}${reason ? `: ${reason}` : ''}`), { status: res.status, detail });
+  }
   async _get(path, { signed = false } = {}) {
     const headers = { 'X-Uid': String(this.uid) };
     let url = `${this._base}${path}`;
@@ -303,10 +311,7 @@ class FoxClient {
       headers['X-Api-Key'] = this.apiKey;
     }
     const res = await fetch(url, { headers });
-    if (!res.ok) {
-      const detail = await res.json().catch(() => null);
-      throw Object.assign(new Error(`HTTP ${res.status}`), { status: res.status, detail });
-    }
+    if (!res.ok) throw await this._error(res);
     return _foxDec(this._key, await res.json());
   }
   async _post(path, body = {}, { signed = false } = {}) {
@@ -319,10 +324,7 @@ class FoxClient {
       payload = _foxEnc(this._key, this.apiKey, body);
     }
     const res = await fetch(`${this._base}${path}`, { method: 'POST', headers, body: JSON.stringify(payload) });
-    if (!res.ok) {
-      const detail = await res.json().catch(() => null);
-      throw Object.assign(new Error(`HTTP ${res.status}`), { status: res.status, detail });
-    }
+    if (!res.ok) throw await this._error(res);
     return _foxDec(this._key, await res.json());
   }
   lookup(gameCode, inputValues) {
@@ -355,9 +357,11 @@ module.exports = ({ app, db, auth, member, wrap, bad, tellAdmin, limited, baray,
     if (!snap.exists) return;
     const o = snap.data(), code = CODES[`${o.region}|${o.pack}`];
     if (!code || !foxReady()) return;
-    await ref.update({ supplier: 'sending automatically: check Fox Store before sending by hand' });
+    // Short and always the same for one order (the order id itself can be 65+ characters).
+    const foxRef = crypto.createHash('sha256').update(ref.id).digest('hex').slice(0, 32);
+    await ref.update({ foxRef, supplier: 'sending automatically: check Fox Store before sending by hand' });
     try {
-      const r = await foxClient().order({ gameCode: code[0], itemCode: code[1], reference: ref.id, player_id: o.playerId, ...(o.zoneId ? { server_id: o.zoneId } : {}) });
+      const r = await foxClient().order({ gameCode: code[0], itemCode: code[1], reference: foxRef, player_id: o.playerId, ...(o.zoneId ? { server_id: o.zoneId } : {}) });
       await ref.update({ status: 'sent_to_supplier', supplierOrderId: String(r.id), supplier: `Fox order ${r.id} (${r.status}): do NOT send again` });
     } catch (e) {
       console.error('[mlbb] Fox order failed:', ref.id, e.message, JSON.stringify(e.detail || null));
