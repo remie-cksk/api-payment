@@ -318,6 +318,7 @@ class FoxClient {
     const headers = { 'X-Uid': String(this.uid), 'Content-Type': 'application/json' };
     let payload;
     if (signed) {
+      headers['X-Api-Key'] = this.apiKey; // lookups send this and work; Fox may need it to read the body
       payload = _foxEnc(this._key, this.apiKey, this._sign('POST', path, body));
     } else {
       headers['X-Api-Key'] = this.apiKey;
@@ -337,7 +338,9 @@ class FoxClient {
     return this._post('/orders', body, { signed: true });
   }
 }
-const foxClient = () => new FoxClient({ uid: E.FOX_UID, apiKey: E.FOX_API_KEY, apiSecret: E.FOX_API_SECRET });
+// Trimmed: a stray space or line break pasted into Render is cut from HTTP headers but NOT from the encrypted body.
+const clean = (v) => String(v || '').trim();
+const foxClient = () => new FoxClient({ uid: clean(E.FOX_UID), apiKey: clean(E.FOX_API_KEY), apiSecret: clean(E.FOX_API_SECRET) });
 
 module.exports = ({ app, db, auth, member, wrap, bad, tellAdmin, limited, baray, guard, markPaid, ipHash }) => {
   const notify = async (ref) => {
