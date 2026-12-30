@@ -1558,6 +1558,8 @@ app.post('/api/order/pay/:id', wrap(async (req, res) => {
   res.json({ paid: !!pay.paid, checkoutUrl: pay.paid ? '' : pay.checkoutUrl });
 }));
 
+// Extra gateway collections mounted by feature modules (e.g. mlorders from mlbb.js): [collection, check(ref, data, verify)].
+const extraGatewayChecks = [];
 // Baray webhook. Only encrypted_order_id is used, and the payment is re-checked with Baray before anything is released.
 // Order states are claimed in transactions, so duplicate or replayed deliveries cannot deliver or credit twice.
 app.post('/api/baray/webhook', wrap(async (req, res) => {
@@ -1565,8 +1567,8 @@ app.post('/api/baray/webhook', wrap(async (req, res) => {
   if (!barayConfigStatus().ready) return res.status(503).send('Not configured');
   let id = '';
   try { id = barayDecrypt(req.body?.encrypted_order_id); } catch {}
-  if (!/^[A-Za-z0-9]{1,40}$/.test(id)) return res.status(400).send('Bad payload');
-  for (const [col, check] of [['orders', checkOrder], ['topups', checkTopup]]) {
+  if (!/^[A-Za-z0-9_-]{1,80}$/.test(id)) return res.status(400).send('Bad payload');
+  for (const [col, check] of [['orders', checkOrder], ['topups', checkTopup], ...extraGatewayChecks]) {
     const ref = db.collection(col).doc(id), snap = await ref.get();
     if (!snap.exists || snap.data().payment?.provider !== 'baray') continue;
     let data = snap.data();
@@ -2203,7 +2205,13 @@ app.post('/api/account/merge-guest', auth, member, wrap(async (req, res) => {
     snap.docs.forEach((d) => batch.update(d.ref, { uid: mu, userEmail: req.user.email, userName: req.user.name || req.user.email.split('@')[0], guest: false, mergedFromGuest: true }));
     await batch.commit();
   }
-  res.json({ merged: snap.size, spins, points, cents });
+  const games = await db.collection('mlorders').where('uid', '==', gu).limit(200).get();
+  if (games.size) {
+    const batch = db.batch();
+    games.docs.forEach((d) => batch.update(d.ref, { uid: mu, email: req.user.email, guest: false, mergedFromGuest: true }));
+    await batch.commit();
+  }
+  res.json({ merged: snap.size + games.size, spins, points, cents });
 }));
 
 // ---------- email codes: forgot password / add recovery email ----------
@@ -2609,7 +2617,12 @@ app.get('/health/services', (_, res) => {
     },
   });
 });
-require('./mlbb')({ app, db, auth, member, wrap, bad, tellAdmin, limited });
+const mlbb = require('./mlbb')({
+  app, db, auth, member, wrap, bad, tellAdmin, limited,
+  baray: { ready: () => barayConfigStatus().ready, create: createBarayPayment, check: checkBarayPayment },
+  guard: guardNew, markPaid, ipHash,
+});
+if (mlbb && typeof mlbb.checkOrder === 'function') extraGatewayChecks.push(['mlorders', mlbb.checkOrder]);
 const emailStatusAtStart = emailConfigStatus();
 const bakongStatusAtStart = bakongConfigStatus();
 const paywayStatusAtStart = paywayConfigStatus();
