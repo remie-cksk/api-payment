@@ -929,6 +929,24 @@ async function tellAdmin(text) {
     return r.ok;
   } catch (e) { console.warn('[telegram] send failed:', e?.name || 'error'); return false; } // never log the URL: it holds the token
 }
+// One startup message only: each restart updates it instead of adding another.
+async function tellStartup() {
+  if (!TG_TOKEN || !TG_CHAT) return;
+  const call = (method, body) => fetch('https://api.telegram.org/bot' + TG_TOKEN + '/' + method, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ chat_id: TG_CHAT, ...body }), signal: AbortSignal.timeout(8000),
+  });
+  const when = new Date().toLocaleString('en-GB', { timeZone: 'Asia/Phnom_Penh', dateStyle: 'short', timeStyle: 'short' });
+  const text = '✅ Tinhmk server started. Order alerts are on.\n🕒 Last start: ' + when;
+  try {
+    const ref = db.collection('meta').doc('startupAlert');
+    const old = (await ref.get()).data();
+    if (old?.chat === TG_CHAT && (await call('editMessageText', { message_id: old.id, text })).ok) return;
+    const r = await call('sendMessage', { text, disable_notification: true });
+    if (!r.ok) return console.warn('[telegram] startup message failed: HTTP', r.status);
+    await ref.set({ chat: TG_CHAT, id: (await r.json()).result.message_id });
+  } catch (e) { console.warn('[telegram] startup message failed:', e?.name || 'error'); }
+}
 const alertText = (title, id, o, why) => `${title}\nOrder: ${id}\nRoblox: @${o.fields?.roblox || '?'}\nRobux: ${robuxOf(o)}\nPaid: $${(Number(o.cents || 0) / 100).toFixed(2)}${o.guest ? ' (guest)' : ''}\nReason: ${String(why || '-').slice(0, 300)}`;
 const processingSeen = new Map(); // order id -> first time seen as processing
 let alertBusy = false;
@@ -2640,5 +2658,5 @@ app.listen(E.PORT || 3000, () => {
     '| App Check enforced:', E.ENFORCE_APP_CHECK === '1');
   console.log('[startup] Bakong worker tick:', Math.round(BAKONG_WORKER_TICK_MS / 1000) + 's', '| new-order check every:', Math.round(BAKONG_NEW_CHECK_MS / 1000) + 's', '| daily budget:', BAKONG_CHECKS_PER_DAY, '| 0 pending=no call, 1=single, 2-50=1 batch, 51-100=2 batches');
   console.log('[startup] Auto Robux server up');
-  tellAdmin('✅ Tinhmk server started. Order alerts are on.');
+  tellStartup();
 });
