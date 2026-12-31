@@ -450,6 +450,14 @@ module.exports = ({ app, db, auth, member, wrap, bad, tellAdmin, limited, baray,
     try {
       const r = await foxClient().lookup(LOOKUP_GAME[region], { player_id: pid, ...(zid ? { server_id: zid } : {}) });
       const name = r && r.valid === true && typeof r.name === 'string' ? r.name.trim().slice(0, 40) : '';
+      // ID tab: refuse accounts that the KH or PH check recognizes (Fox's Indonesia check accepts them too).
+      if (name && region === 'id') {
+        for (const game of [LOOKUP_GAME.kh, LOOKUP_GAME.ph]) {
+          const other = await foxClient().lookup(game, { player_id: pid, server_id: zid });
+          if (other && other.valid === true) return { ok: false, error: 'not_found' };
+          if (!other || other.valid !== false) throw new Error('unclear region reply');
+        }
+      }
       if (!name) return { ok: false, error: 'not_found' };
       if (found.size > 2000) found.clear();
       found.set(key, { at: Date.now(), name });
