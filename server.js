@@ -2,6 +2,7 @@
 // with Firebase orders/balance, Bakong legacy reconciliation, anti-spam and live stock.
 require('dotenv').config();
 const crypto = require('crypto');
+const net = require('net');
 const express = require('express');
 const cors = require('cors');
 const admin = require('firebase-admin');
@@ -9,13 +10,37 @@ const QRCode = require('qrcode');
 const { BakongKHQR, khqrData, IndividualInfo } = require('bakong-khqr');
 
 const E = process.env;
+// Keep the API alive on stray async errors: a crash/restart shows up to mobile users as 502/503.
+process.on('unhandledRejection', (e) => console.error('[unhandledRejection]', (e && e.stack) || e));
+process.on('uncaughtException', (e) => console.error('[uncaughtException]', (e && e.stack) || e));
 admin.initializeApp({ projectId: E.FIREBASE_PROJECT_ID || 'buymk-data' });
 const db = admin.firestore();
 const FV = admin.firestore.FieldValue;
 const app = express();
 app.set('trust proxy', E.TRUST_PROXY === '1' ? 1 : false);
+const isIp = (s) => !!s && net.isIP(String(s).trim()) !== 0;
+// Real visitor IP. Cloudflare sits in front of Render, so req.ip can be the Cloudflare edge IP
+// (which made every visitor share one rate-limit counter and caused random 429s).
+// Cloudflare always sets CF-Connecting-IP to the visitor; True-Client-IP is a fallback.
+function clientIp(req) {
+  if (E.TRUST_PROXY === '1') {
+    const cf = String(req.headers['cf-connecting-ip'] || '').trim();
+    if (isIp(cf)) return cf;
+    const tc = String(req.headers['true-client-ip'] || '').trim();
+    if (isIp(tc)) return tc;
+  }
+  return String(req.ip || (req.socket && req.socket.remoteAddress) || '');
+}
 app.use(express.json({ limit: '20kb' }));
-app.use(cors({ origin: (E.ALLOWED_ORIGIN || '').split(',').map((s) => s.trim().replace(/\/$/, '')).filter(Boolean) }));
+const ALLOWED_ORIGINS = (E.ALLOWED_ORIGIN || '').split(',').map((s) => s.trim().replace(/\/$/, '').toLowerCase()).filter(Boolean);
+for (const o of [...ALLOWED_ORIGINS]) { // also accept the www / non-www twin of each configured site
+  try {
+    const u = new URL(o);
+    const twin = u.hostname.startsWith('www.') ? u.origin.replace('://www.', '://') : u.origin.replace('://', '://www.');
+    if (!ALLOWED_ORIGINS.includes(twin)) ALLOWED_ORIGINS.push(twin);
+  } catch (_) {}
+}
+app.use(cors({ origin: (origin, cb) => { if (!origin) return cb(null, true); cb(null, ALLOWED_ORIGINS.includes(String(origin).replace(/\/$/, '').toLowerCase()) ? origin : false); } }));
 
 const WINDOW_MS = (Number(E.PAY_WINDOW_MINUTES) || 10) * 60 * 1000;
 const MIN_RATE = Number(E.MIN_USD_PER_ROBUX || 0.0085); // fallback only when config/prices is missing
@@ -23,14 +48,14 @@ const SUPPLIER_URL = 'https://buysellrobux.com/api/v1/robux/orders';
 const REF_PTS = 25, REF_MAX = 5, DAILY_PTS = 10;
 const DEFAULT_TIERS = [[50, .55], [100, .95], [200, 1.89], [300, 2.69], [400, 3.59], [500, 4.49], [600, 5.39], [700, 6.29], [800, 7.19], [1000, 8.99]];
 const bgBudgetUsed = () => limited('bg:global', Number(E.BAKONG_BG_CHECKS_PER_HOUR || 30), 3600e3);
-const bad = (m, status = 400) => Object.assign(new Error(m), { status });
+const bad = (m, status = 400, extra) => Object.assign(new Error(m), { status }, extra ? { extra } : {});
 const wrap = (fn) => (req, res) => fn(req, res).catch((e) => {
   if (e.status) return res.status(e.status).json({ error: e.message, ...(e.extra || {}) });
   console.error(e); res.status(500).json({ error: 'Server error' });
 });
 const qrImg = (s) => QRCode.toDataURL(s, { width: 520, margin: 1 });
 const robuxOf = (o) => (o.items || []).reduce((s, i) => s + Number(i.key) * Number(i.qty), 0);
-const ipHash = (req) => crypto.createHash('sha256').update(String(req.ip) + (E.IP_SALT || '')).digest('hex').slice(0, 16);
+const ipHash = (req) => crypto.createHash('sha256').update(clientIp(req) + (E.IP_SALT || '')).digest('hex').slice(0, 16);
 const GUEST_MAX_ROBUX = Number(E.GUEST_MAX_ROBUX || 5000);            // max Robux per guest order
 const GUEST_PAID_PER_HOUR = Number(E.GUEST_PAID_PER_HOUR || 3);        // paid guest orders per network per hour
 const GUEST_MAX_SESSIONS = Number(E.GUEST_MAX_SESSIONS_PER_IP || 5);   // guest sessions per network per day
@@ -42,11 +67,13 @@ const todayKey = () => new Date(Date.now() + 7 * 3600e3).toISOString().slice(0, 
 
 // ---------- anti-spam ----------
 const hits = new Map();
-function limited(key, max, ms) {
+// Returns 0 when allowed (and records the hit), or the seconds to wait when the limit is reached.
+function limitedWait(key, max, ms) {
   const now = Date.now(), a = (hits.get(key) || []).filter((t) => now - t < ms);
-  if (a.length >= max) { hits.set(key, a); return true; }
-  a.push(now); hits.set(key, a); return false;
+  if (a.length >= max) { hits.set(key, a); return Math.max(1, Math.ceil((ms - (now - a[0])) / 1000)); }
+  a.push(now); hits.set(key, a); return 0;
 }
+function limited(key, max, ms) { return limitedWait(key, max, ms) > 0; }
 setInterval(() => { const n = Date.now(); for (const [k, a] of hits) if (!a.some((t) => n - t < 3600e3)) hits.delete(k); }, 600e3).unref();
 
 // QR generation is UNLIMITED: making, re-making or abandoning QRs never counts toward any limit.
@@ -62,7 +89,7 @@ function slowDown(key, gapFor) {
   if (wait > 0) throw bad(`Please wait ${Math.ceil(wait / 1000)}s before making another QR.`, 429);
 }
 function guardNew(req, scope) {
-  const uid = req.user.uid;
+  const uid = req.user.uid, ip = clientIp(req);
   if (req.guest) {   // stricter, network-based limits for guests (they have no account to trace)
     const ih = ipHash(req), now = Date.now(), sess = guestSessions.get(ih) || new Map();
     if (!sess.has(uid) && sess.size >= GUEST_MAX_SESSIONS) throw bad('Too many guest sessions from this network. Please sign in to continue.', 429);
@@ -73,12 +100,12 @@ function guardNew(req, scope) {
   // Unlimited QRs, but the more UNPAID QRs someone makes in an hour, the longer the pause between new ones.
   // (Never a hard block; paying successfully resets the user's counter.)
   slowDown(`qr:${uid}`, (n) => (n < 8 ? 3000 : n < 16 ? 10000 : n < 30 ? 30000 : 60000));
-  slowDown(`qr:ip:${req.ip}`, (n) => (n < 30 ? 0 : n < 60 ? 10000 : 30000));
+  slowDown(`qr:ip:${ip}`, (n) => (n < 30 ? 0 : n < 60 ? 10000 : 30000));
   if (paidRecent(`${scope}:${uid}`).length >= PAID_PER_HOUR) throw bad('You reached the hourly limit of completed payments. Please try again later.', 429);
   hits.get(`qr:${uid}`).push(Date.now());
-  const ipa = hits.get(`qr:ip:${req.ip}`) || []; ipa.push(Date.now()); hits.set(`qr:ip:${req.ip}`, ipa);
+  const ipa = hits.get(`qr:ip:${ip}`) || []; ipa.push(Date.now()); hits.set(`qr:ip:${ip}`, ipa);
 }
-const pollLimit = (req) => { if (limited(`poll:${req.ip}`, 150, 60000)) throw bad('Too many requests', 429); };
+const pollLimit = (req) => { const wait = limitedWait(`poll:${clientIp(req)}`, 150, 60000); if (wait) throw bad('Too many requests', 429, { retryAfter: wait }); };
 
 async function auth(req, res, next) {
   try {
@@ -1532,7 +1559,7 @@ async function checkPaywayTopup(ref, verifyNow = true) {
 app.post('/api/payway/callback', wrap(async (req, res) => {
   const tranId = String(req.body?.tran_id || '').trim().slice(0, 20);
   if (!tranId) return res.status(400).send('Missing tran_id');
-  if (limited('payway-callback:' + req.ip, 120, 60000)) return res.status(429).send('Too many callbacks');
+  if (limited('payway-callback:' + clientIp(req), 120, 60000)) return res.status(429).send('Too many callbacks');
   try {
     const mappingSnap = await db.collection('paywayTransactions').doc(tranId).get();
     const mapping = mappingSnap.exists ? mappingSnap.data() : null;
@@ -1581,7 +1608,7 @@ const extraGatewayChecks = [];
 // Baray webhook. Only encrypted_order_id is used, and the payment is re-checked with Baray before anything is released.
 // Order states are claimed in transactions, so duplicate or replayed deliveries cannot deliver or credit twice.
 app.post('/api/baray/webhook', wrap(async (req, res) => {
-  if (limited('baray-webhook:' + req.ip, 120, 60000)) return res.status(503).send('Busy');
+  if (limited('baray-webhook:' + clientIp(req), 120, 60000)) return res.status(503).send('Busy');
   if (!barayConfigStatus().ready) return res.status(503).send('Not configured');
   let id = '';
   try { id = barayDecrypt(req.body?.encrypted_order_id); } catch {}
@@ -1839,7 +1866,7 @@ app.post('/api/order/support/:id', wrap(async (req, res) => {
   const ref = db.collection('orders').doc(String(req.params.id).slice(0, 40)), snap = await ref.get();
   const o = snap.exists ? snap.data() : null;
   if (!o || !o.viewToken || req.body?.k !== o.viewToken) throw bad('Order not found', 404);
-  if (limited('support:' + ref.id, 3, 3600000) || limited('support-ip:' + req.ip, 10, 3600000)) return res.json({ ok: true });
+  if (limited('support:' + ref.id, 3, 3600000) || limited('support-ip:' + clientIp(req), 10, 3600000)) return res.json({ ok: true });
   await tellAdmin(alertText('💬 Customer is contacting support', ref.id, o, `status ${o.status}${o.payment?.paidAt ? ', paid ' + o.payment.paidAt : ''}`));
   res.json({ ok: true });
 }));
@@ -2166,7 +2193,7 @@ function trackState(o) {
   return o.status === 'cancelled' ? 'cancelled' : 'expired';
 }
 app.get('/api/order/track/:id', wrap(async (req, res) => {
-  if (limited('track:' + req.ip, 60, 60000)) throw bad('Too many requests', 429);
+  const wait = limitedWait('track:' + clientIp(req), 60, 60000); if (wait) throw bad('Too many requests', 429, { retryAfter: wait });
   const k = String(req.query.k || ''), s = await db.collection('orders').doc(String(req.params.id)).get(), o = s.data();
   if (!s.exists || !o.viewToken || k.length !== o.viewToken.length || !crypto.timingSafeEqual(Buffer.from(k), Buffer.from(o.viewToken))) throw bad('Order not found', 404);
   res.json({ id: s.id, state: trackState(o), robux: robuxOf(o), usd: Number(o.total) || 0, roblox: String(o.fields?.roblox || ''), date: o.date,
@@ -2178,7 +2205,7 @@ app.get('/api/order/track/:id', wrap(async (req, res) => {
 // ---------- public reviews (from the 👍 / 😐 / 👎 feedback) ----------
 let revCache = { at: 0, data: null };
 app.get('/api/reviews', wrap(async (req, res) => {
-  if (limited('rev:' + req.ip, 60, 60000)) throw bad('Too many requests', 429);
+  const wait = limitedWait('rev:' + clientIp(req), 60, 60000); if (wait) throw bad('Too many requests', 429, { retryAfter: wait });
   if (Date.now() - revCache.at > 300000) {
     const snap = await db.collection('feedback').orderBy('at', 'desc').limit(300).get();
     const all = snap.docs.map((d) => d.data()), good = all.filter((x) => x.choice === 'good'), recent = good.slice(0, 8);
@@ -2387,8 +2414,8 @@ async function checkCode(kind, email, code) {
   return r;
 }
 function ipGate(req, kind) {
-  if (limited(`rs:gap:${req.ip}`, 1, 3000)) throw bad('Please slow down.', 429);
-  if (limited(`rs:ip:${kind}:${req.ip}`, Number(E.RESET_PER_IP_HOUR || 10), 3600e3)) throw bad('Too many requests from your network. Please try again later.', 429);
+  if (limited(`rs:gap:${clientIp(req)}`, 1, 3000)) throw bad('Please slow down.', 429);
+  if (limited(`rs:ip:${kind}:${clientIp(req)}`, Number(E.RESET_PER_IP_HOUR || 10), 3600e3)) throw bad('Too many requests from your network. Please try again later.', 429);
   if (limited('rs:all', Number(E.RESET_GLOBAL_PER_HOUR || 200), 3600e3)) throw bad('Email service is busy. Please try again later.', 429);
 }
 async function getAuthUserByEmailOrNull(email) {
@@ -2478,7 +2505,7 @@ app.post('/api/points/daily', auth, member, wrap(async (req, res) => {
 app.post('/api/points/referral', auth, member, wrap(async (req, res) => {
   const uid = req.user.uid, inviter = String(req.body.inviter || '');
   if (!inviter || inviter === uid || inviter.length > 128 || inviter.includes('/')) throw bad('Invalid invite');
-  if (limited('ref:' + req.ip, 5, 24 * 3600e3)) throw bad('Too many sign-ups from this network today', 429);
+  if (limited('ref:' + clientIp(req), 5, 24 * 3600e3)) throw bad('Too many sign-ups from this network today', 429);
   const created = new Date((await admin.auth().getUser(uid)).metadata.creationTime).getTime();
   if (Date.now() - created > 10 * 60 * 1000) throw bad('Invite bonus is only for brand-new accounts');
   const fref = db.collection('users').doc(uid), iref = db.collection('users').doc(inviter), rref = db.collection('referrals').doc(uid);
@@ -2526,14 +2553,29 @@ app.post('/api/spin', auth, member, wrap(async (req, res) => {
 // ---------- Roblox username lookup (server-side; avoids browser CORS/proxy mirrors) ----------
 const robloxLookupCache = new Map();
 const ROBLOX_LOOKUP_TTL_MS = 10 * 60 * 1000;
-async function getRobloxJson(url, options = {}) {
+async function getRobloxJson(url, options = {}, timeoutMs = 10000) {
   const response = await fetch(url, {
     ...options,
     headers: { Accept: 'application/json', ...(options.headers || {}) },
-    signal: AbortSignal.timeout(10000),
+    signal: AbortSignal.timeout(timeoutMs),
   });
   if (!response.ok) return { ok: false, status: response.status, data: null };
   return { ok: true, status: response.status, data: await response.json().catch(() => null) };
+}
+// One quiet retry for network blips / 5xx from Roblox; 4xx (including 429) are real answers.
+// 6s per try keeps the whole username check inside the browser's 16s timeout.
+async function getRobloxJsonRetry(url, options = {}, tries = 2) {
+  let lastErr, last;
+  for (let i = 0; i < tries; i++) {
+    try {
+      const r = await getRobloxJson(url, options, 6000);
+      if (r.ok || (r.status >= 400 && r.status < 500)) return r;
+      last = r;
+    } catch (e) { lastErr = e; }
+    if (i < tries - 1) await new Promise((res) => setTimeout(res, 350));
+  }
+  if (lastErr) throw lastErr;
+  return last;
 }
 app.post('/api/roblox/lookup', wrap(async (req, res) => {
   const username = String(req.body?.username || '').trim().replace(/^@/, '');
@@ -2541,11 +2583,13 @@ app.post('/api/roblox/lookup', wrap(async (req, res) => {
   const key = username.toLowerCase();
   const cached = robloxLookupCache.get(key);
   if (cached && cached.expiresAt > Date.now()) return res.json(cached.value);
-  if (limited('roblox-lookup:' + req.ip, 15, 60000)) throw bad('Too many Roblox username checks. Please wait a minute and try again.', 429);
+  // Keyed by the real visitor IP (mobile networks share one IP through CGNAT, so 30/min is friendlier).
+  const wait = limitedWait('roblox-lookup:' + clientIp(req), 30, 60000);
+  if (wait) throw bad('Too many Roblox username checks. Please wait a minute and try again.', 429, { retryAfter: wait });
 
   let lookup;
   try {
-    lookup = await getRobloxJson('https://users.roblox.com/v1/usernames/users', {
+    lookup = await getRobloxJsonRetry('https://users.roblox.com/v1/usernames/users', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ usernames: [username], excludeBannedUsers: false }),
@@ -2568,9 +2612,10 @@ app.post('/api/roblox/lookup', wrap(async (req, res) => {
     return res.json(value);
   }
 
+  // Display name/avatar are nice-to-have: short timeout so they can never delay the username result for long.
   const [detailsResult, avatarResult] = await Promise.all([
-    getRobloxJson('https://users.roblox.com/v1/users/' + encodeURIComponent(user.id)).catch(() => ({ ok: false, data: null })),
-    getRobloxJson('https://thumbnails.roblox.com/v1/users/avatar-headshot?userIds=' + encodeURIComponent(user.id) + '&size=150x150&format=Png&isCircular=false').catch(() => ({ ok: false, data: null })),
+    getRobloxJson('https://users.roblox.com/v1/users/' + encodeURIComponent(user.id), {}, 3500).catch(() => ({ ok: false, data: null })),
+    getRobloxJson('https://thumbnails.roblox.com/v1/users/avatar-headshot?userIds=' + encodeURIComponent(user.id) + '&size=150x150&format=Png&isCircular=false', {}, 3500).catch(() => ({ ok: false, data: null })),
   ]);
   const details = detailsResult.data || {};
   const avatarRows = Array.isArray(avatarResult.data?.data) ? avatarResult.data.data : [];
@@ -2605,7 +2650,8 @@ async function supplierStock() {
   return stockCache.robux;
 }
 app.get('/api/stock', wrap(async (req, res) => {
-  if (limited('stock:' + req.ip, 60, 60000)) return res.status(429).json({ robux: null });
+  const wait = limitedWait('stock:' + clientIp(req), 60, 60000);
+  if (wait) return res.status(429).json({ robux: null, retryAfter: wait });
   const robux = await supplierStock();
   res.json({ robux, at: stockCache.robux == null ? 0 : stockCache.at });
 }));
@@ -2636,7 +2682,7 @@ app.get('/health/services', (_, res) => {
   });
 });
 const mlbb = require('./mlbb')({
-  app, db, auth, member, wrap, bad, tellAdmin, limited,
+  app, db, auth, member, wrap, bad, tellAdmin, limited, limitedWait, clientIp,
   baray: { ready: () => barayConfigStatus().ready, create: createBarayPayment, check: checkBarayPayment },
   guard: guardNew, markPaid, ipHash,
 });
