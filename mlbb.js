@@ -442,14 +442,34 @@ module.exports = ({ app, db, auth, member, wrap, bad, tellAdmin, limited, baray,
   // Checks a Mobile Legends account (Player ID + Zone ID) at Fox Store and returns its in-game name.
   // Public (works before sign-in); never places an order. Free Fire has a Player ID only.
   const LOOKUP_GAME = { kh: 'mlbb', ph: 'mlbb_exclusive', id: 'mlbb_id', ff: 'free-fire-kh-instant' };
+  // A Mobile Legends Player ID + Zone ID names one account, so when the KH / PH name check fails,
+  // ask through the Indonesia one, which works. This only finds the name: orders keep their own region's codes.
+  const LOOKUP_BACKUP = { kh: 'mlbb_id', ph: 'mlbb_id' };
+  const askName = async (game, input) => {
+    const r = await foxClient().lookup(game, input);
+    return r && r.valid === true && typeof r.name === 'string' ? r.name.trim().slice(0, 40) : '';
+  };
+  const lookupName = async (region, input) => {
+    const backup = LOOKUP_BACKUP[region];
+    try {
+      const name = await askName(LOOKUP_GAME[region], input);
+      if (name || !backup) return name;
+    } catch (e) {
+      if (!backup) throw e;
+      console.warn('[mlbb] lookup failed, trying backup:', region, e.message, JSON.stringify(e.detail || null));
+      const name = await askName(backup, input);
+      if (!name) throw e; // unsure: report "cannot check", not "account not found"
+      return name;
+    }
+    return askName(backup, input);
+  };
   const found = new Map(); // verified accounts, 10 minutes
   const findAccount = async (region, pid, zid) => {
     const key = `${region}|${pid}|${zid}`, hit = found.get(key);
     if (hit && Date.now() - hit.at < 600e3) return { ok: true, name: hit.name };
     if (!foxConfigured()) return { ok: false, error: 'lookup_unavailable' };
     try {
-      const r = await foxClient().lookup(LOOKUP_GAME[region], { player_id: pid, ...(zid ? { server_id: zid } : {}) });
-      const name = r && r.valid === true && typeof r.name === 'string' ? r.name.trim().slice(0, 40) : '';
+      const name = await lookupName(region, { player_id: pid, ...(zid ? { server_id: zid } : {}) });
       if (!name) return { ok: false, error: 'not_found' };
       if (found.size > 2000) found.clear();
       found.set(key, { at: Date.now(), name });
