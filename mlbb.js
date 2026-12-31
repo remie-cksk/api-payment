@@ -301,7 +301,7 @@ class FoxClient {
     const reason = said ? (typeof said === 'string' ? said : JSON.stringify(said)).slice(0, 200) : '';
     return Object.assign(new Error(`HTTP ${res.status}${reason ? `: ${reason}` : ''}`), { status: res.status, detail });
   }
-  async _get(path, { signed = false } = {}) {
+  async _get(path, { signed = false, timeoutMs = 10000 } = {}) {
     const headers = { 'X-Uid': String(this.uid) };
     let url = `${this._base}${path}`;
     if (signed) {
@@ -310,11 +310,12 @@ class FoxClient {
     } else {
       headers['X-Api-Key'] = this.apiKey;
     }
-    const res = await fetch(url, { headers });
+    // Always time out: a hung connection used to keep the request (and the "checking ID" spinner) waiting for minutes.
+    const res = await fetch(url, { headers, signal: AbortSignal.timeout(timeoutMs) });
     if (!res.ok) throw await this._error(res);
     return _foxDec(this._key, await res.json());
   }
-  async _post(path, body = {}, { signed = false } = {}) {
+  async _post(path, body = {}, { signed = false, timeoutMs = 10000 } = {}) {
     const headers = { 'X-Uid': String(this.uid), 'Content-Type': 'application/json' };
     let payload;
     headers['X-Api-Key'] = this.apiKey;
@@ -322,28 +323,41 @@ class FoxClient {
     // encrypted, although its sample client does that (tested 30 Dec 2026). Lookups stay encrypted.
     if (signed) payload = this._sign('POST', path, body);
     else payload = _foxEnc(this._key, this.apiKey, body);
-    const res = await fetch(`${this._base}${path}`, { method: 'POST', headers, body: JSON.stringify(payload) });
+    const res = await fetch(`${this._base}${path}`, { method: 'POST', headers, body: JSON.stringify(payload), signal: AbortSignal.timeout(timeoutMs) });
     if (!res.ok) throw await this._error(res);
     return _foxDec(this._key, await res.json());
   }
-  lookup(gameCode, inputValues) {
-    return this._post(`/games/${gameCode}/lookup`, { input_values: inputValues });
+  // Account lookup: one retry for network/timeout/5xx blips (Fox 4xx replies are final), 6.5s per attempt.
+  async lookup(gameCode, inputValues) {
+    const path = `/games/${gameCode}/lookup`, body = { input_values: inputValues };
+    let lastErr;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try { return await this._post(path, body, { timeoutMs: 6500 }); }
+      catch (e) {
+        lastErr = e;
+        const s = Number(e && e.status) || 0;
+        if (s && s < 500) throw e;
+        if (attempt === 0) await new Promise((res) => setTimeout(res, 300));
+      }
+    }
+    throw lastErr;
   }
   order({ gameCode, itemCode, gameItemId, reference, ...inputValues } = {}) {
     const body = { ...inputValues, reference: reference ?? crypto.randomUUID() };
     if (gameItemId != null) body.game_item_id = gameItemId;
     else { body.game_code = gameCode; body.item_code = itemCode; }
-    return this._post('/orders', body, { signed: true });
+    // Longer timeout than lookups: a real order can take a while, and timing out early forces a manual check.
+    return this._post('/orders', body, { signed: true, timeoutMs: 30000 });
   }
   orderStatus(id) {
-    return this._get(`/orders/${encodeURIComponent(id)}`, { signed: true });
+    return this._get(`/orders/${encodeURIComponent(id)}`, { signed: true, timeoutMs: 15000 });
   }
 }
 // Trimmed: a stray space or line break pasted into Render is cut from HTTP headers but NOT from the encrypted body.
 const clean = (v) => String(v || '').trim();
 const foxClient = () => new FoxClient({ uid: clean(E.FOX_UID), apiKey: clean(E.FOX_API_KEY), apiSecret: clean(E.FOX_API_SECRET) });
 
-module.exports = ({ app, db, auth, member, wrap, bad, tellAdmin, limited, baray, guard, markPaid, ipHash }) => {
+module.exports = ({ app, db, auth, member, wrap, bad, tellAdmin, limited, limitedWait, clientIp, baray, guard, markPaid, ipHash }) => {
   const notify = async (ref) => {
     const snap = await ref.get();
     if (!snap.exists) return;
@@ -443,29 +457,46 @@ module.exports = ({ app, db, auth, member, wrap, bad, tellAdmin, limited, baray,
   // Public (works before sign-in); never places an order. Free Fire has a Player ID only.
   const LOOKUP_GAME = { kh: 'mlbb', ph: 'mlbb_exclusive', id: 'mlbb_id', ff: 'free-fire-kh-instant' };
   const found = new Map(); // verified accounts, 10 minutes
+  const notFound = new Map(); // wrong IDs, 60 seconds, so a double tap does not ask Fox again
+  const lookups = new Map(); // one Fox request per ID even when the page asks twice at once
   const findAccount = async (region, pid, zid) => {
     const key = `${region}|${pid}|${zid}`, hit = found.get(key);
     if (hit && Date.now() - hit.at < 600e3) return { ok: true, name: hit.name };
+    const missAt = notFound.get(key);
+    if (missAt && Date.now() - missAt < 60e3) return { ok: false, error: 'not_found' };
     if (!foxConfigured()) return { ok: false, error: 'lookup_unavailable' };
-    try {
-      const r = await foxClient().lookup(LOOKUP_GAME[region], { player_id: pid, ...(zid ? { server_id: zid } : {}) });
-      const name = r && r.valid === true && typeof r.name === 'string' ? r.name.trim().slice(0, 40) : '';
-      // ID tab: refuse accounts that the KH or PH check recognizes (Fox's Indonesia check accepts them too).
-      if (name && region === 'id') {
-        for (const game of [LOOKUP_GAME.kh, LOOKUP_GAME.ph]) {
-          const other = await foxClient().lookup(game, { player_id: pid, server_id: zid });
-          if (other && other.valid === true) return { ok: false, error: 'not_found' };
-          if (!other || other.valid !== false) throw new Error('unclear region reply');
+    if (lookups.has(key)) return lookups.get(key);
+    const run = (async () => {
+      try {
+        const r = await foxClient().lookup(LOOKUP_GAME[region], { player_id: pid, ...(zid ? { server_id: zid } : {}) });
+        const name = r && r.valid === true && typeof r.name === 'string' ? r.name.trim().slice(0, 40) : '';
+        // ID tab: refuse accounts that the KH or PH check recognizes (Fox's Indonesia check accepts them too).
+        // Both checks run in parallel so the "checking ID" spinner stays short.
+        if (name && region === 'id') {
+          const others = await Promise.all([LOOKUP_GAME.kh, LOOKUP_GAME.ph].map((game) => foxClient().lookup(game, { player_id: pid, server_id: zid })));
+          for (const other of others) {
+            if (other && other.valid === true) return { ok: false, error: 'not_found' };
+            if (!other || other.valid !== false) throw new Error('unclear region reply');
+          }
         }
+        if (!name) return { ok: false, error: 'not_found' };
+        if (found.size > 2000) found.clear();
+        found.set(key, { at: Date.now(), name });
+        notFound.delete(key);
+        return { ok: true, name };
+      } catch (e) {
+        console.error('[mlbb] lookup failed:', region, e.message, JSON.stringify(e.detail || null));
+        return { ok: false, error: 'lookup_unavailable' };
       }
-      if (!name) return { ok: false, error: 'not_found' };
-      if (found.size > 2000) found.clear();
-      found.set(key, { at: Date.now(), name });
-      return { ok: true, name };
-    } catch (e) {
-      console.error('[mlbb] lookup failed:', region, e.message, JSON.stringify(e.detail || null));
-      return { ok: false, error: 'lookup_unavailable' };
+    })();
+    lookups.set(key, run);
+    const out = await run;
+    lookups.delete(key);
+    if (out && out.error === 'not_found') {
+      if (notFound.size > 2000) notFound.clear();
+      notFound.set(key, Date.now());
     }
+    return out;
   };
   // No verified account, no payment.
   const requireAccount = async ({ region, pid, zid }) => {
@@ -480,7 +511,9 @@ module.exports = ({ app, db, auth, member, wrap, bad, tellAdmin, limited, baray,
     const pid = typeof playerId === 'string' ? playerId.trim() : '';
     const zid = PRODUCTS[region].zone && typeof zoneId === 'string' ? zoneId.trim() : '';
     if (!/^\d{5,12}$/.test(pid) || (PRODUCTS[region].zone && !/^\d{3,6}$/.test(zid))) throw bad('Check your game ID');
-    if (limited('mllook:' + (req.ip || 'x'), 240, 3600e3)) throw bad('Too many checks. Please wait a moment.', 429);
+    // Keyed by the real visitor IP behind Cloudflare, never the shared Cloudflare edge IP.
+    const wait = limitedWait('mllook:' + (clientIp(req) || 'x'), 240, 3600e3);
+    if (wait) throw bad('Too many checks. Please wait a moment.', 429, { retryAfter: wait });
     res.json(await findAccount(region, pid, zid));
   }));
   // Shared checks for balance and KHQR orders: package exists and is priced, price matches, IDs and request id are valid.
@@ -674,7 +707,8 @@ module.exports = ({ app, db, auth, member, wrap, bad, tellAdmin, limited, baray,
   }));
   // Order page after paying. The secret token stands in for a login, so it works for guests in any browser.
   app.get('/api/ml/order/track/:id', wrap(async (req, res) => {
-    if (limited('mltrack:' + req.ip, 90, 60000)) throw bad('Too many requests', 429);
+    const wait = limitedWait('mltrack:' + clientIp(req), 90, 60000);
+    if (wait) throw bad('Too many requests', 429, { retryAfter: wait });
     const ref = db.collection('mlorders').doc(String(req.params.id || '').slice(0, 80));
     const snap = await ref.get(), o = snap.exists ? snap.data() : null, k = Buffer.from(String(req.query.k || ''));
     const t = Buffer.from(String((o && o.viewToken) || ''));
