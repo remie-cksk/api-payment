@@ -327,20 +327,47 @@ class FoxClient {
     if (!res.ok) throw await this._error(res);
     return _foxDec(this._key, await res.json());
   }
-  // Account lookup: one retry for network/timeout/5xx blips (Fox 4xx replies are final), 6.5s per attempt.
+  // Account lookup. Fox's lookup sometimes stalls for many seconds (mostly Mobile Legends). A lookup has no side
+  // effects, so when the first try is still silent after 2.5s a second try starts in parallel and the first reply wins;
+  // a network/5xx failure before that is retried right away. Fox 4xx replies are final. The whole call is capped at 7s
+  // (the old 6.5s x 2 sequential retry could keep the "checking ID" spinner for 13s+).
   async lookup(gameCode, inputValues) {
     const path = `/games/${gameCode}/lookup`, body = { input_values: inputValues };
-    let lastErr;
-    for (let attempt = 0; attempt < 2; attempt++) {
-      try { return await this._post(path, body, { timeoutMs: 6500 }); }
-      catch (e) {
-        lastErr = e;
-        const s = Number(e && e.status) || 0;
-        if (s && s < 500) throw e;
-        if (attempt === 0) await new Promise((res) => setTimeout(res, 300));
-      }
-    }
-    throw lastErr;
+    const DEADLINE = 7000, HEDGE_AFTER = 2500, started = Date.now();
+    return await new Promise((resolve, reject) => {
+      let launched = 0, pending = 0, done = false, hedge = null, final4xx = null;
+      const left = () => Math.max(800, DEADLINE - (Date.now() - started));
+      const finish = (ok, value) => {
+        if (done) return;
+        done = true;
+        clearTimeout(hedge);
+        if (ok) resolve(value); else reject(value);
+      };
+      const launch = () => {
+        if (done || launched >= 2) return;
+        launched++;
+        pending++;
+        this._post(path, body, { timeoutMs: left() }).then(
+          (r) => { pending--; finish(true, r); },
+          (e) => {
+            pending--;
+            const s = Number(e && e.status) || 0;
+            if (s && s < 500) {
+              // A real Fox error answer (bad key, rate limit, ...). Only final once nothing else is still running.
+              if (!final4xx) final4xx = e;
+              if (pending === 0) finish(false, final4xx);
+              return;
+            }
+            if (pending === 0) {
+              if (launched < 2) launch(); // network error / timeout / 5xx: retry at once, no sleeping
+              else finish(false, final4xx || e);
+            }
+          }
+        );
+      };
+      hedge = setTimeout(() => { if (!done && launched < 2) launch(); }, HEDGE_AFTER);
+      launch();
+    });
   }
   order({ gameCode, itemCode, gameItemId, reference, ...inputValues } = {}) {
     const body = { ...inputValues, reference: reference ?? crypto.randomUUID() };
@@ -468,16 +495,25 @@ module.exports = ({ app, db, auth, member, wrap, bad, tellAdmin, limited, limite
     if (lookups.has(key)) return lookups.get(key);
     const run = (async () => {
       try {
-        const r = await foxClient().lookup(LOOKUP_GAME[region], { player_id: pid, ...(zid ? { server_id: zid } : {}) });
-        const name = r && r.valid === true && typeof r.name === 'string' ? r.name.trim().slice(0, 40) : '';
-        // ID tab: refuse accounts that the KH or PH check recognizes (Fox's Indonesia check accepts them too).
-        // Both checks run in parallel so the "checking ID" spinner stays short.
-        if (name && region === 'id') {
-          const others = await Promise.all([LOOKUP_GAME.kh, LOOKUP_GAME.ph].map((game) => foxClient().lookup(game, { player_id: pid, server_id: zid })));
-          for (const other of others) {
-            if (other && other.valid === true) return { ok: false, error: 'not_found' };
-            if (!other || other.valid !== false) throw new Error('unclear region reply');
+        const input = { player_id: pid, ...(zid ? { server_id: zid } : {}) };
+        const read = (r) => (r && r.valid === true && typeof r.name === 'string' ? r.name.trim().slice(0, 40) : '');
+        let name = '';
+        if (region === 'id') {
+          // Fox's Indonesia check also accepts KH/PH accounts, so those two checks are required too. Run all three
+          // together (one wait instead of two); a missing Indonesia result answers "not found" without waiting for them.
+          const checks = [LOOKUP_GAME.id, LOOKUP_GAME.kh, LOOKUP_GAME.ph].map((game) =>
+            foxClient().lookup(game, input).then((v) => ({ ok: true, v }), (e) => ({ ok: false, e })));
+          const main = await checks[0];
+          if (!main.ok) throw main.e;
+          name = read(main.v);
+          if (!name) return { ok: false, error: 'not_found' };
+          for (const other of await Promise.all(checks.slice(1))) {
+            if (!other.ok) throw other.e;
+            if (other.v && other.v.valid === true) return { ok: false, error: 'not_found' };
+            if (!other.v || other.v.valid !== false) throw new Error('unclear region reply');
           }
+        } else {
+          name = read(await foxClient().lookup(LOOKUP_GAME[region], input));
         }
         if (!name) return { ok: false, error: 'not_found' };
         if (found.size > 2000) found.clear();
